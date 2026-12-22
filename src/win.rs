@@ -36,6 +36,7 @@ const ROTATE_EVENT: u32 = 1 << 3;
 const RECONCILE_EVENT: u32 = 1 << 4;
 const WINDOW_EVENT: u32 = 1 << 5;
 const FULLSCREEN_EVENT: u32 = 1 << 6;
+const TRAY_EVENT: u32 = 1 << 7;
 const ROTATE_TIMER: usize = 1;
 const RECONCILE_TIMER: usize = 2;
 const FULLSCREEN_TIMER: usize = 3;
@@ -188,6 +189,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
         }
         WM_HOTKEY | NEXT => {
             record(NEXT_EVENT);
+            LRESULT(0)
+        }
+        // The shell may send this instead of posting it, so it cannot rely on the message loop.
+        TRAY => {
+            if matches!(lp.0 as u32, WM_RBUTTONUP | WM_CONTEXTMENU | WM_LBUTTONUP) {
+                record(TRAY_EVENT);
+            }
             LRESULT(0)
         }
         WM_TIMER => {
@@ -1285,18 +1293,6 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
         while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
             match message.message {
                 WM_QUIT => running = false,
-                TRAY if matches!(
-                    message.lParam.0 as u32,
-                    WM_RBUTTONUP | WM_CONTEXTMENU | WM_LBUTTONUP
-                ) =>
-                {
-                    let id = menu(hwnd, &app.config, &app.status());
-                    match app.command(id) {
-                        Ok(true) => (),
-                        Ok(false) => running = false,
-                        Err(e) => notify(&e),
-                    }
-                }
                 _ => {
                     let _ = TranslateMessage(&message);
                     DispatchMessageW(&message);
@@ -1310,6 +1306,16 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
         let events = EVENTS.swap(0, Ordering::Relaxed);
         if events != 0 {
             app.handle(events);
+            if events & TRAY_EVENT != 0 {
+                let id = menu(hwnd, &app.config, &app.status());
+                match app.command(id) {
+                    Ok(true) => (),
+                    Ok(false) => break,
+                    Err(e) => notify(&e),
+                }
+                // Clicks made while the menu or its dialogs were open must not reopen it.
+                EVENTS.fetch_and(!TRAY_EVENT, Ordering::Relaxed);
+            }
             continue;
         }
         let handles: Vec<HANDLE> = app.watch.handles.iter().map(|h| h.0).collect();
@@ -1352,6 +1358,20 @@ mod tests {
         }
         let temp = std::env::temp_dir();
         assert!(local_folder(&temp).is_ok());
+    }
+    #[test]
+    fn tray_clicks_sent_to_the_window_procedure_are_recorded() {
+        // The shell may send the callback, bypassing the message loop.
+        let recorded = |mouse: u32| unsafe {
+            EVENTS.fetch_and(!TRAY_EVENT, Ordering::Relaxed);
+            wndproc(HWND::default(), TRAY, WPARAM(1), LPARAM(mouse as isize));
+            EVENTS.fetch_and(!TRAY_EVENT, Ordering::Relaxed) & TRAY_EVENT != 0
+        };
+        for click in [WM_RBUTTONUP, WM_CONTEXTMENU, WM_LBUTTONUP] {
+            assert!(recorded(click), "{click:#x}");
+        }
+        assert!(!recorded(WM_MOUSEMOVE));
+        assert!(!recorded(WM_RBUTTONDOWN));
     }
     const SCREEN: Bounds = Bounds {
         left: -1920,
