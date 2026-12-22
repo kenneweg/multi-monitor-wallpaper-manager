@@ -19,7 +19,13 @@ jobs:
       - run: cargo test --locked --target x86_64-pc-windows-msvc
       - run: cargo build --locked --release --target x86_64-pc-windows-msvc
       - run: ./scripts/Test-CLI.ps1 -ExecutablePath ./target/x86_64-pc-windows-msvc/release/stillshift.exe
+      - name: Build per-user installer with pinned Inno Setup
+        run: ./scripts/Build-Installer.ps1
+      - name: Exercise installer on clean runner
+        run: ./scripts/Test-Installer.ps1 -InstallerPath ./dist/stillshift-1.0.0-setup.exe -ExecutablePath ./target/x86_64-pc-windows-msvc/release/stillshift.exe
       - uses: actions/upload-artifact@v4
         with:
           name: stillshift-windows-x64
-          path: target/x86_64-pc-windows-msvc/release/stillshift.exe
+          path: |
+            target/x86_64-pc-windows-msvc/release/stillshift.exe
+            dist/stillshift-1.0.0-setup.exe

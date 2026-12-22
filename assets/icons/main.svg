@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+  <defs><clipPath id="front"><rect x="18" y="92" width="146" height="132" rx="10"/></clipPath></defs>
+  <rect fill="#0c3248" x="26" y="18" width="204" height="204" rx="18"/>
+  <rect fill="#2ac4af" x="44" y="34" width="170" height="162" rx="12"/>
+  <polygon fill="#0b7084" points="44,152 94,98 130,136 158,110 214,166 214,184 202,196 44,196"/>
+  <circle fill="#ffc86a" cx="176" cy="74" r="20"/>
+  <rect fill="#147fac" x="2" y="76" width="178" height="162" rx="18"/>
+  <g clip-path="url(#front)">
+    <rect fill="#f2fafc" x="18" y="92" width="146" height="132"/>
+    <polygon fill="#93d9dd" points="18,174 66,126 101,161 123,139 164,180 164,224 18,224"/>
+    <polygon fill="#147fac" points="18,200 68,150 108,190 129,169 164,204 164,224 18,224"/>
+  </g>
+</svg>

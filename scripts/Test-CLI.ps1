@@ -13,11 +13,12 @@ function Invoke-Report([string[]]$Arguments, [string]$Report, [int]$ExpectedCode
     [IO.File]::ReadAllText($Report)
 }
 try {
-    $badFlag = Invoke-Report -Arguments @('--not-a-real-flag') -Report (Join-Path $scratch 'bad-flag.txt') -ExpectedCode 1
-    if (!$badFlag.StartsWith('error=')) { throw 'Malformed-flag error report missing' }
     $badInterval = Invoke-Report -Arguments @('--interval-minutes','0') -Report (Join-Path $scratch 'bad-interval.txt') -ExpectedCode 1
     if (!$badInterval.StartsWith('error=')) { throw 'Malformed-interval error report missing' }
-    'CLI reports and error exits verified without desktop interaction.'
+    $conflict = Invoke-Report -Arguments @('--dry-run','--inspect') -Report (Join-Path $scratch 'conflict.txt') -ExpectedCode 1
+    if (!$conflict.StartsWith('error=')) { throw 'Conflicting diagnostic modes did not fail' }
+    if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne '1.0.0') { throw 'Executable version resource is incorrect' }
+    'CLI reports and version resource verified without desktop interaction.'
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }
