@@ -1,3 +1,44 @@
-# Stillshift
+# Stillshift - Multi-Monitor Wallpaper Manager for Windows 11
 
-Lightweight native wallpaper manager for Windows 11. Under development.
+Stillshift puts a different wallpaper on each monitor and changes them together on a schedule. A lightweight, open-source random wallpaper changer for local images, it replaces DisplayFusion's wallpaper features with a small native Rust application. It is independent of, and not affiliated with, DisplayFusion.
+
+- Native system tray menu; no web UI, runtime, service, telemetry, or application network requests.
+- Random slideshow every 60 minutes by default, with a shuffle bag and distinct images per monitor.
+- Windows handles aspect-preserving crop to fill, monitor geometry, and rendering.
+- **Ctrl + Win + R** changes all wallpapers. A registration conflict produces a visible warning.
+- Folder changes, monitor changes, wake, and Explorer restarts are handled by Windows events.
+- Optional fullscreen pause and launch at login. No fullscreen or folder polling.
+- Single Windows x64 executable; no administrator privileges needed.
+
+## Install
+
+Download `stillshift.exe` and `SHA256SUMS.txt` from [Releases](https://github.com/kenneweg/multi-monitor-wallpaper-manager/releases) when a version is available. Verify with `Get-FileHash .\stillshift.exe -Algorithm SHA256`. The binary is unsigned; Windows may display SmartScreen reputation warnings.
+
+Put the executable in a permanent local folder and launch it. Choose a wallpaper folder in the native folder picker. Use the tray icon to choose an interval, pause, advance, enable fullscreen pause, enable startup, or exit. Windows may initially place the icon in the tray overflow area.
+
+At least one usable image per attached monitor is needed. If there are fewer, Stillshift leaves the existing desktop alone and explains the problem in its tray status. Keep only one wallpaper manager active. See [safe migration and rollback](docs/migration.md).
+
+## Behavior and limits
+
+The folder is non-recursive. JPEG, PNG, BMP/DIB, GIF (first frame), TIFF (first frame), and JPEG XR/WDP are candidates; Windows WIC must decode the image and Windows Shell must accept it. Codec availability varies. Animated wallpapers, internet downloads, and network folders are outside the scope. For predictable offline behavior, use a local drive without junctions, symbolic links, or cloud placeholders. Images larger than 32768 pixels on either axis are rejected.
+
+A corrupt or vanished image is skipped without stopping the manager. Rejected files become eligible again when their size or modification time changes. Additions join the shuffle; removals leave it. A missing folder preserves the desktop and is watched through its nearest existing parent. Notifications update the collection; the next scheduled change uses it. Monitor changes and wake trigger a debounced reassignment. Pausing defers changes; resume applies a pending reassignment.
+
+All attached monitors receive one rotation request. Windows exposes sequential per-monitor calls, **not an atomic multi-monitor transition**. There can be visible skew. See [benchmarks](docs/benchmarks.md) for measurements and limitations. Mixed resolutions, rotations, DPI and arrangements are delegated to the Shell rather than recreated in custom rendering code.
+
+Fullscreen pause checks Windows notification state and visible fullscreen windows on **every monitor**, including an unfocused game. Inspection happens when a rotation is requested. A deferred rotation resumes after foreground, geometry, hide, minimize or close events; there is no periodic fullscreen scan. Borderless windows covering a monitor count as fullscreen applications. This is a conservative heuristic, rather than a game-specific detector. Manual Next and the hotkey still work while the schedule is paused; fullscreen pause defers them.
+
+## Build and test
+
+Install stable Rust for `x86_64-pc-windows-msvc` and Visual Studio Build Tools with Desktop development with C++ and the Windows SDK. In PowerShell:
+
+```powershell
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+cargo test --locked --target x86_64-pc-windows-msvc
+cargo build --locked --release --target x86_64-pc-windows-msvc
+```
+
+The executable is `target\x86_64-pc-windows-msvc\release\stillshift.exe`. The MSVC CRT is linked statically. Platform-independent tests also run on Linux. CI checks formatting, lint, behavior tests and optimized Windows builds. A maintainer pushing a `v*` tag triggers the tested Windows x64 release and SHA-256 checksum workflow.
+
+See [configuration and diagnostics](docs/configuration.md), [architecture](docs/architecture.md), [measured benchmarks](docs/benchmarks.md), and [migration](docs/migration.md). Licensed under [MIT](LICENSE).
