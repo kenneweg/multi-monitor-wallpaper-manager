@@ -21,8 +21,9 @@ resolution.1440x2560=C:\Wallpapers\Portrait
 Startup uses only the current user's `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value named `Stillshift`, with a quoted executable path. The installer uses the same value as a manual installation. Moving a portable executable requires toggling startup off and on from its new location. There is no scheduled task or service.
 
 ```powershell
-# Decode the collection and propose a monitor assignment; does not change
-# wallpaper, settings, startup, or another running manager.
+# Decode the default folder and any saved override folders, and propose a monitor
+# assignment; does not change wallpaper, settings, startup, or another running
+# manager. Reports why the default folder is unreadable if a monitor needs it.
 .\stillshift.exe --dry-run --folder 'C:\Wallpapers' --report "$env:TEMP\stillshift-dry-run.txt"
 
 # Read the current Windows wallpaper, crop position and slideshow status.
