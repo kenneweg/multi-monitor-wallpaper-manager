@@ -111,6 +111,10 @@ impl Collection {
         }
         self.remaining.retain(|p| p != path);
     }
+    /// Make a rejected image eligible again from the next cycle.
+    pub fn release(&mut self, path: &PathBuf) {
+        self.bad.remove(path);
+    }
     /// Return valid members of a failed plan; the next plan draws them in the same order.
     pub fn return_unapplied(&mut self, plan: Vec<PathBuf>) {
         for path in plan.into_iter().rev() {

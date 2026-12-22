@@ -614,12 +614,15 @@ unsafe fn monitors(wall: &IDesktopWallpaper) -> Result<Vec<(ComString, RECT)>, S
     }
     Ok(result)
 }
-unsafe fn valid_image(factory: &IWICImagingFactory, path: &Path) -> Result<(), String> {
-    local_folder(path)?;
+unsafe fn valid_image(factory: &IWICImagingFactory, path: &Path) -> Result<(), HRESULT> {
+    local_folder(path).map_err(|_| E_FAIL)?;
     use std::os::windows::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).map_err(err)?;
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        e.raw_os_error()
+            .map_or(E_FAIL, |code| HRESULT::from_win32(code as u32))
+    })?;
     if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-        return Err("Not a regular local file".into());
+        return Err(E_FAIL);
     }
     let decoder = factory
         .CreateDecoderFromFilename(
@@ -628,15 +631,17 @@ unsafe fn valid_image(factory: &IWICImagingFactory, path: &Path) -> Result<(), S
             GENERIC_READ,
             WICDecodeMetadataCacheOnDemand,
         )
-        .map_err(err)?;
-    let frame = decoder.GetFrame(0).map_err(err)?;
+        .map_err(|e| e.code())?;
+    let frame = decoder.GetFrame(0).map_err(|e| e.code())?;
     let mut width = 0;
     let mut height = 0;
-    frame.GetSize(&mut width, &mut height).map_err(err)?;
+    frame
+        .GetSize(&mut width, &mut height)
+        .map_err(|e| e.code())?;
     if width == 0 || height == 0 || width > 32768 || height > 32768 {
-        return Err("Image dimensions outside 1..32768".into());
+        return Err(E_FAIL);
     }
-    let converter = factory.CreateFormatConverter().map_err(err)?;
+    let converter = factory.CreateFormatConverter().map_err(|e| e.code())?;
     converter
         .Initialize(
             &frame,
@@ -646,7 +651,7 @@ unsafe fn valid_image(factory: &IWICImagingFactory, path: &Path) -> Result<(), S
             0.0,
             WICBitmapPaletteTypeCustom,
         )
-        .map_err(err)?;
+        .map_err(|e| e.code())?;
     let stride = width * 4;
     let mut row = vec![0u8; stride as usize];
     for y in 0..height {
@@ -656,7 +661,9 @@ unsafe fn valid_image(factory: &IWICImagingFactory, path: &Path) -> Result<(), S
             Width: width as i32,
             Height: 1,
         };
-        converter.CopyPixels(&rect, stride, &mut row).map_err(err)?;
+        converter
+            .CopyPixels(&rect, stride, &mut row)
+            .map_err(|e| e.code())?;
     }
     Ok(())
 }
@@ -741,20 +748,83 @@ unsafe fn inspect_desktop() -> Result<String, String> {
     }
     Ok(output)
 }
-/// Return the paths Windows cannot decode.
-unsafe fn undecodable(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+struct Unusable {
+    path: PathBuf,
+    /// A Win32 failure such as a sharing violation, not a verdict on the image data.
+    transient: bool,
+}
+unsafe fn unusable(paths: &[PathBuf]) -> Result<Vec<Unusable>, String> {
     let _com = Com::new()?;
     let factory: IWICImagingFactory =
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(err)?;
     Ok(paths
         .iter()
-        .filter(|path| valid_image(&factory, path).is_err())
-        .cloned()
+        .filter_map(|path| {
+            let code = valid_image(&factory, path).err()?;
+            Some(Unusable {
+                path: path.clone(),
+                transient: code == HRESULT::from_win32(code.0 as u32 & 0xffff),
+            })
+        })
         .collect())
 }
 enum Outcome {
     Applied(String),
-    Rejected(Vec<PathBuf>),
+    Unusable(Vec<Unusable>),
+    Refused(PathBuf, String),
+}
+/// Files stay rejected only when the failure is shown to be their own: undecodable
+/// data, or a refusal followed by a successful assignment of other images.
+fn assign_wallpapers(
+    collection: &mut Collection,
+    count: usize,
+    mut apply: impl FnMut(&[PathBuf]) -> Result<Outcome, String>,
+) -> Result<String, String> {
+    let mut transient = Vec::new();
+    let mut refused: Vec<(PathBuf, String)> = Vec::new();
+    // Every retry rejects at least one image, so assign eventually fails.
+    let result = loop {
+        let plan = match collection.assign(count) {
+            Ok(plan) => plan,
+            Err(e) => break Err(e),
+        };
+        match apply(&plan) {
+            Ok(Outcome::Applied(diagnostic)) => break Ok(diagnostic),
+            Ok(Outcome::Unusable(bad)) => {
+                for image in bad {
+                    collection.reject(&image.path);
+                    if image.transient {
+                        transient.push(image.path);
+                    }
+                }
+                collection.return_unapplied(plan);
+            }
+            Ok(Outcome::Refused(path, e)) => {
+                collection.reject(&path);
+                collection.return_unapplied(plan);
+                refused.push((path, e.clone()));
+                if refused.len() > 1 {
+                    break Err(e);
+                }
+            }
+            Err(e) => {
+                collection.return_unapplied(plan);
+                break Err(e);
+            }
+        }
+    };
+    for path in &transient {
+        collection.release(path);
+    }
+    if result.is_err() {
+        for (path, _) in &refused {
+            collection.release(path);
+        }
+        if let Some((_, first)) = refused.into_iter().next() {
+            return Err(first);
+        }
+    }
+    result
 }
 unsafe fn apply(paths: &[PathBuf]) -> Result<Outcome, String> {
     let cpu_start = process_cpu_ticks()?;
@@ -764,9 +834,9 @@ unsafe fn apply(paths: &[PathBuf]) -> Result<Outcome, String> {
     if paths.len() != monitors.len() {
         return Err("Monitor topology changed; rotation cancelled".into());
     }
-    let bad = undecodable(paths)?;
+    let bad = unusable(paths)?;
     if !bad.is_empty() {
-        return Ok(Outcome::Rejected(bad));
+        return Ok(Outcome::Unusable(bad));
     }
     wall.SetPosition(DWPOS_FILL).map_err(err)?;
     let start = Instant::now();
@@ -775,7 +845,7 @@ unsafe fn apply(paths: &[PathBuf]) -> Result<Outcome, String> {
         if let Err(e) = wall.SetWallpaper(id.id(), PCWSTR(wide(path).as_ptr())) {
             // Blame the image only while its monitor is still attached.
             return if attached_rect(&wall, id.id()).is_some() {
-                Ok(Outcome::Rejected(vec![path.clone()]))
+                Ok(Outcome::Refused(path.clone(), err(e)))
             } else {
                 Err(err(e))
             };
@@ -950,26 +1020,17 @@ impl App {
         if count == 0 {
             return Err("No attached monitors; waiting for display change".into());
         }
-        // Every retry rejects at least one image, so assign eventually fails.
-        loop {
-            let plan = self.collection.assign(count)?;
-            match unsafe { apply(&plan) } {
-                Ok(Outcome::Applied(diagnostic)) => {
-                    self.last_change_ms = Some(started.elapsed().as_millis());
-                    return Ok(diagnostic);
-                }
-                Ok(Outcome::Rejected(bad)) => {
-                    for path in &bad {
-                        self.collection.reject(path);
-                    }
-                    self.collection.return_unapplied(plan);
-                }
-                Err(e) => {
-                    self.collection.return_unapplied(plan);
-                    return Err(e);
-                }
-            }
-        }
+        let diagnostic =
+            assign_wallpapers(&mut self.collection, count, |plan| unsafe { apply(plan) })?;
+        self.last_change_ms = Some(started.elapsed().as_millis());
+        Ok(diagnostic)
+    }
+    fn configure(&mut self, change: impl FnOnce(&mut Config)) -> Result<(), String> {
+        let mut config = self.config.clone();
+        change(&mut config);
+        save(&config)?;
+        self.config = config;
+        Ok(())
     }
     fn handle(&mut self, mut events: u32) {
         if events & TASKBAR_EVENT != 0 {
@@ -1018,20 +1079,14 @@ impl App {
             1 => self.next()?,
             2 => {
                 if let Some(folder) = unsafe { choose_folder(self.hwnd) }? {
-                    let config = Config {
-                        folder,
-                        ..self.config.clone()
-                    };
-                    save(&config)?;
-                    self.config = config;
+                    self.configure(|config| config.folder = folder)?;
                     self.collection = Collection::new(seed());
                     self.refresh();
                     self.rotate(false)?;
                 }
             }
             3 => {
-                self.config.paused = !self.config.paused;
-                save(&self.config)?;
+                self.configure(|config| config.paused = !config.paused)?;
                 self.timer()?;
                 if self.config.paused {
                     self.hooks = Hooks::default();
@@ -1043,8 +1098,7 @@ impl App {
                 }
             }
             4 => {
-                self.config.fullscreen_pause = !self.config.fullscreen_pause;
-                save(&self.config)?;
+                self.configure(|config| config.fullscreen_pause = !config.fullscreen_pause)?;
                 if !self.config.fullscreen_pause {
                     self.hooks = Hooks::default();
                     if self.pending && !self.config.paused {
@@ -1056,8 +1110,7 @@ impl App {
             5 => startup(!startup_enabled())?,
             6 => return Ok(false),
             15 | 30 | 60 | 120 => {
-                self.config.minutes = id;
-                save(&self.config)?;
+                self.configure(|config| config.minutes = id)?;
                 self.timer()?;
             }
             _ => (),
@@ -1132,11 +1185,11 @@ pub fn run() -> Result<(), String> {
         local_folder(&config.folder)?;
         let files = scan(&config.folder).map_err(err)?;
         let paths: Vec<_> = files.keys().cloned().collect();
-        let bad = unsafe { undecodable(&paths) }?;
+        let bad = unsafe { unusable(&paths) }?;
         let mut bag = Collection::new(seed());
         bag.reconcile(files);
-        for path in &bad {
-            bag.reject(path);
+        for image in &bad {
+            bag.reject(&image.path);
         }
         let count = unsafe { monitor_count() }?;
         let plan = bag.assign(count)?;
@@ -1146,7 +1199,7 @@ pub fn run() -> Result<(), String> {
             count,
             bag.available(),
             bad.iter()
-                .map(|p| format!("rejected={}\n", p.display()))
+                .map(|image| format!("rejected={}\n", image.path.display()))
                 .collect::<String>(),
             plan.iter()
                 .map(|p| p.display().to_string())
@@ -1369,6 +1422,68 @@ mod tests {
         app.refresh();
         assert!(app.status().contains("folder unavailable"));
     }
+    fn collection(images: usize) -> Collection {
+        let mut collection = Collection::new(3);
+        collection.reconcile(
+            (0..images)
+                .map(|i| {
+                    let stamp = stillshift::Stamp {
+                        length: 1,
+                        modified: None,
+                    };
+                    (format!("{i}.jpg").into(), stamp)
+                })
+                .collect(),
+        );
+        collection
+    }
+    #[test]
+    fn one_refused_image_is_replaced_and_rejected() {
+        let mut images = collection(5);
+        let mut refused = None;
+        let result = assign_wallpapers(&mut images, 2, |plan| {
+            if refused.is_none() {
+                refused = Some(plan[1].clone());
+                return Ok(Outcome::Refused(plan[1].clone(), "refused".into()));
+            }
+            assert!(!plan.contains(refused.as_ref().unwrap()));
+            Ok(Outcome::Applied("done".into()))
+        });
+        assert_eq!(result.unwrap(), "done");
+        assert_eq!(images.available(), 4);
+    }
+    #[test]
+    fn systemic_refusal_stops_with_the_original_error_and_keeps_images() {
+        for (count, attempts) in [(1000, 2), (2, 1)] {
+            let mut images = collection(count);
+            let mut calls = 0;
+            let result = assign_wallpapers(&mut images, 2, |plan| {
+                calls += 1;
+                Ok(Outcome::Refused(plan[0].clone(), format!("error {calls}")))
+            });
+            assert_eq!(result.unwrap_err(), "error 1");
+            assert_eq!(calls, attempts);
+            assert_eq!(images.available(), count);
+        }
+    }
+    #[test]
+    fn transient_read_failures_skip_an_image_without_rejecting_it() {
+        for (transient, available) in [(true, 3), (false, 2)] {
+            let mut images = collection(3);
+            let mut skipped = None;
+            assign_wallpapers(&mut images, 2, |plan| {
+                if let Some(path) = &skipped {
+                    assert!(!plan.contains(path));
+                    return Ok(Outcome::Applied(String::new()));
+                }
+                let path = plan[0].clone();
+                skipped = Some(path.clone());
+                Ok(Outcome::Unusable(vec![Unusable { path, transient }]))
+            })
+            .unwrap();
+            assert_eq!(images.available(), available);
+        }
+    }
     #[test]
     fn windows_decoder_accepts_pixels_and_rejects_corrupt_or_vanished_files() {
         let dir = std::env::temp_dir().join(format!("stillshift-wic-{}", std::process::id()));
@@ -1398,10 +1513,19 @@ mod tests {
             name.insert(0, 0xd800);
             let odd = dir.join(OsString::from_wide(&name));
             std::fs::copy(&good, &odd).unwrap();
-            assert_eq!(
-                undecodable(&[odd, bad.clone(), good.clone()]).unwrap(),
-                std::slice::from_ref(&bad)
-            );
+            let found = unusable(&[odd, bad.clone(), good.clone()]).unwrap();
+            assert_eq!(found.len(), 1);
+            assert!(found[0].path == bad && !found[0].transient);
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&good)
+                .unwrap();
+            let found = unusable(std::slice::from_ref(&good)).unwrap();
+            assert!(found.len() == 1 && found[0].transient);
+            drop(lock);
+            assert!(unusable(std::slice::from_ref(&good)).unwrap().is_empty());
             assert!(valid_image(&factory, &bad).is_err());
             std::fs::remove_file(&good).unwrap();
             assert!(valid_image(&factory, &good).is_err());
