@@ -45,7 +45,7 @@ The first installed build was sampled for 1,200.268 sampler seconds (1,198.775 p
 
 Stillshift private bytes ranged from 2,719,744 to 2,822,144. There was no observed CPU-time increment at the counter's resolution. The under-5-MB target was met in this paused state; no CPU speedup ratio is inferred from zero increments. A normal-state comparison after rotation and opening the folder picker is still pending safe desktop verification.
 
-The last measured optimized x64 build was **309,760 bytes**; later tray-handling changes have not been remeasured. An earlier installed build completed a two-monitor rotation in 57 ms, with per-monitor API calls completing 1,839 and 3,719 microseconds after the first call began. Those are preliminary operation measurements, not final-build presentation timings. No visual skew or general rotation-speedup ratio is claimed.
+The current optimized x64 build is **309,760 bytes**. An earlier installed build completed a two-monitor rotation in 57 ms, with per-monitor API calls completing 1,839 and 3,719 microseconds after the first call began. Those are preliminary operation measurements, not final-build presentation timings. No visual skew or general rotation-speedup ratio is claimed.
 
 Read-only fullscreen testing found Windows returning `QUNS_ACCEPTS_NOTIFICATIONS` while a fullscreen application was visible but unfocused. The additional all-monitor window inspection in an earlier build correctly reported fullscreen in that situation. The window classification has since been rewritten; the current version has unit tests but still needs live verification. No focus was moved to obtain a foreground-game sample, so that specific case remains unmeasured.
 
