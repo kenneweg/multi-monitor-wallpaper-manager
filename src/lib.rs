@@ -65,6 +65,8 @@ pub struct Stamp {
     pub modified: Option<SystemTime>,
 }
 
+const NOT_ENOUGH: &str = "Not enough usable images for every monitor";
+
 #[derive(Default)]
 pub struct Collection {
     files: BTreeMap<PathBuf, Stamp>,
@@ -115,9 +117,9 @@ impl Collection {
     pub fn release(&mut self, path: &PathBuf) {
         self.bad.remove(path);
     }
-    /// Return valid members of a failed plan; the next plan draws them in the same order.
+    /// Return the valid, unapplied members of a failed plan.
     pub fn return_unapplied(&mut self, plan: Vec<PathBuf>) {
-        for path in plan.into_iter().rev() {
+        for path in plan {
             if self.files.contains_key(&path)
                 && !self.bad.contains_key(&path)
                 && !self.remaining.contains(&path)
@@ -136,25 +138,31 @@ impl Collection {
     /// At a cycle boundary deferred duplicates stay in the next bag.
     pub fn assign(&mut self, monitors: usize) -> Result<Vec<PathBuf>, String> {
         if monitors > self.available() {
-            return Err("Not enough usable images for every monitor".into());
+            return Err(NOT_ENOUGH.into());
         }
         let mut result = Vec::with_capacity(monitors);
         while result.len() < monitors {
-            if self.remaining.is_empty() {
-                self.remaining = self
-                    .files
-                    .keys()
-                    .filter(|p| !self.bad.contains_key(*p))
-                    .cloned()
-                    .collect();
-                self.shuffle();
-            }
-            let Some(index) = self.remaining.iter().rposition(|p| !result.contains(p)) else {
-                return Err("No distinct wallpaper available".into());
-            };
-            result.push(self.remaining.remove(index));
+            result.push(self.draw(&result)?);
         }
         Ok(result)
+    }
+    /// Take one image that is not already in the plan.
+    pub fn draw(&mut self, plan: &[PathBuf]) -> Result<PathBuf, String> {
+        if self.remaining.is_empty() {
+            self.remaining = self
+                .files
+                .keys()
+                .filter(|p| !self.bad.contains_key(*p))
+                .cloned()
+                .collect();
+            self.shuffle();
+        }
+        let index = self
+            .remaining
+            .iter()
+            .rposition(|p| !plan.contains(p))
+            .ok_or(NOT_ENOUGH)?;
+        Ok(self.remaining.remove(index))
     }
 }
 
@@ -387,11 +395,9 @@ mod tests {
         let plan = c.assign(3).unwrap();
         let bad = plan[0].clone();
         c.reject(&bad);
-        let kept = plan[1..].to_vec();
         c.return_unapplied(plan);
         let next = c.assign(5).unwrap();
         assert_eq!(next.len(), 5);
-        assert_eq!(next[..2], kept);
         assert!(!next.contains(&bad));
         let mut unique = next;
         unique.sort();

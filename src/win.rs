@@ -768,90 +768,100 @@ unsafe fn unusable(paths: &[PathBuf]) -> Result<Vec<Unusable>, String> {
         })
         .collect())
 }
-enum Outcome {
-    Applied(String),
-    Unusable(Vec<Unusable>),
-    Refused(PathBuf, String),
-}
-/// Files stay rejected only when the failure is shown to be their own: undecodable
-/// data, or a refusal followed by a successful assignment of other images.
+/// Assign one image per monitor, replacing unusable and refused images in place.
+/// `set` returns the Windows error when it refuses an image, or fails the rotation.
+/// Refused images stay rejected only if the rotation succeeds.
 fn assign_wallpapers(
     collection: &mut Collection,
     count: usize,
-    mut apply: impl FnMut(&[PathBuf]) -> Result<Outcome, String>,
-) -> Result<String, String> {
+    mut unusable: impl FnMut(&[PathBuf]) -> Result<Vec<Unusable>, String>,
+    mut set: impl FnMut(usize, &Path) -> Result<Option<String>, String>,
+) -> Result<(), String> {
+    let mut plan = collection.assign(count)?;
+    let mut unchecked: Vec<usize> = (0..count).collect();
+    let mut applied = 0;
     let mut transient = Vec::new();
-    let mut refused: Vec<(PathBuf, String)> = Vec::new();
-    // Every retry rejects at least one image, so assign eventually fails.
+    let mut refused = Vec::new();
+    let mut refusal = None;
     let result = loop {
-        let plan = match collection.assign(count) {
-            Ok(plan) => plan,
-            Err(e) => break Err(e),
-        };
-        match apply(&plan) {
-            Ok(Outcome::Applied(diagnostic)) => break Ok(diagnostic),
-            Ok(Outcome::Unusable(bad)) => {
-                for image in bad {
-                    collection.reject(&image.path);
-                    if image.transient {
-                        transient.push(image.path);
+        if !unchecked.is_empty() {
+            let candidates: Vec<_> = unchecked.iter().map(|&i| plan[i].clone()).collect();
+            let bad = match unusable(&candidates) {
+                Ok(bad) => bad,
+                Err(e) => break Err(e),
+            };
+            unchecked.retain(|&i| bad.iter().any(|image| image.path == plan[i]));
+            for image in bad {
+                collection.reject(&image.path);
+                if image.transient {
+                    transient.push(image.path);
+                }
+            }
+        } else if applied == count {
+            break Ok(());
+        } else {
+            match set(applied, &plan[applied]) {
+                Ok(None) => applied += 1,
+                Ok(Some(e)) => {
+                    collection.reject(&plan[applied]);
+                    refused.push(plan[applied].clone());
+                    let first = refusal.get_or_insert(e);
+                    if refused.len() == count + 3 {
+                        break Err(first.clone());
                     }
+                    unchecked.push(applied);
                 }
-                collection.return_unapplied(plan);
-            }
-            Ok(Outcome::Refused(path, e)) => {
-                collection.reject(&path);
-                collection.return_unapplied(plan);
-                refused.push((path, e.clone()));
-                if refused.len() > 1 {
-                    break Err(e);
-                }
-            }
-            Err(e) => {
-                collection.return_unapplied(plan);
-                break Err(e);
+                Err(e) => break Err(e),
             }
         }
+        if let Err(e) = unchecked
+            .iter()
+            .try_for_each(|&i| collection.draw(&plan).map(|path| plan[i] = path))
+        {
+            break Err(refusal.unwrap_or(e));
+        }
     };
+    if result.is_err() {
+        collection.return_unapplied(plan.split_off(applied));
+        transient.append(&mut refused);
+    }
     for path in &transient {
         collection.release(path);
     }
-    if result.is_err() {
-        for (path, _) in &refused {
-            collection.release(path);
-        }
-        if let Some((_, first)) = refused.into_iter().next() {
-            return Err(first);
-        }
-    }
     result
 }
-unsafe fn apply(paths: &[PathBuf]) -> Result<Outcome, String> {
+unsafe fn apply(collection: &mut Collection) -> Result<String, String> {
     let cpu_start = process_cpu_ticks()?;
     let _com = Com::new()?;
     let wall = desktop()?;
     let monitors = monitors(&wall)?;
-    if paths.len() != monitors.len() {
-        return Err("Monitor topology changed; rotation cancelled".into());
+    if monitors.is_empty() {
+        return Err("No attached monitors; waiting for display change".into());
     }
-    let bad = unusable(paths)?;
-    if !bad.is_empty() {
-        return Ok(Outcome::Unusable(bad));
-    }
-    wall.SetPosition(DWPOS_FILL).map_err(err)?;
-    let start = Instant::now();
+    let mut start = None;
     let mut times = Vec::new();
-    for ((id, _), path) in monitors.iter().zip(paths) {
-        if let Err(e) = wall.SetWallpaper(id.id(), PCWSTR(wide(path).as_ptr())) {
-            // Blame the image only while its monitor is still attached.
-            return if attached_rect(&wall, id.id()).is_some() {
-                Ok(Outcome::Refused(path.clone(), err(e)))
-            } else {
-                Err(err(e))
-            };
-        }
-        times.push(start.elapsed().as_micros().to_string());
-    }
+    assign_wallpapers(
+        collection,
+        monitors.len(),
+        |paths| unusable(paths),
+        |index, path| {
+            if start.is_none() {
+                wall.SetPosition(DWPOS_FILL).map_err(err)?;
+            }
+            let start = start.get_or_insert_with(Instant::now);
+            let id = monitors[index].0.id();
+            if let Err(e) = wall.SetWallpaper(id, PCWSTR(wide(path).as_ptr())) {
+                // Blame the image only while its monitor is still attached.
+                return if attached_rect(&wall, id).is_some() {
+                    Ok(Some(err(e)))
+                } else {
+                    Err(err(e))
+                };
+            }
+            times.push(start.elapsed().as_micros().to_string());
+            Ok(None)
+        },
+    )?;
     let mut memory = PROCESS_MEMORY_COUNTERS_EX {
         cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
         ..Default::default()
@@ -863,14 +873,14 @@ unsafe fn apply(paths: &[PathBuf]) -> Result<Outcome, String> {
     )
     .ok()
     .map_err(err)?;
-    Ok(Outcome::Applied(format!(
+    Ok(format!(
         "applied:{};call_completion_us={};operation_cpu_us={};process_peak_commit={};process_peak_ws={}",
-        paths.len(),
+        monitors.len(),
         times.join(","),
         (process_cpu_ticks()? - cpu_start) / 10,
         memory.PeakPagefileUsage,
         memory.PeakWorkingSetSize
-    )))
+    ))
 }
 
 struct App {
@@ -1016,12 +1026,7 @@ impl App {
         self.hooks = Hooks::default();
         let started = Instant::now();
         self.refresh();
-        let count = unsafe { monitor_count() }?;
-        if count == 0 {
-            return Err("No attached monitors; waiting for display change".into());
-        }
-        let diagnostic =
-            assign_wallpapers(&mut self.collection, count, |plan| unsafe { apply(plan) })?;
+        let diagnostic = unsafe { apply(&mut self.collection) }?;
         self.last_change_ms = Some(started.elapsed().as_millis());
         Ok(diagnostic)
     }
@@ -1437,49 +1442,119 @@ mod tests {
         );
         collection
     }
+    type SetCalls = Vec<(usize, PathBuf)>;
+    /// Refuse the named images; return the result, set calls and validated batches.
+    fn assign_with_refusals(
+        images: &mut Collection,
+        refuse: impl Fn(&Path) -> bool,
+    ) -> (Result<(), String>, SetCalls, Vec<usize>) {
+        let mut calls = Vec::new();
+        let mut validated = Vec::new();
+        let result = assign_wallpapers(
+            images,
+            2,
+            |paths| {
+                validated.push(paths.len());
+                Ok(Vec::new())
+            },
+            |monitor, path| {
+                calls.push((monitor, path.to_path_buf()));
+                Ok(refuse(path).then(|| format!("refused {}", path.display())))
+            },
+        );
+        (result, calls, validated)
+    }
     #[test]
     fn one_refused_image_is_replaced_and_rejected() {
         let mut images = collection(5);
-        let mut refused = None;
-        let result = assign_wallpapers(&mut images, 2, |plan| {
-            if refused.is_none() {
-                refused = Some(plan[1].clone());
-                return Ok(Outcome::Refused(plan[1].clone(), "refused".into()));
-            }
-            assert!(!plan.contains(refused.as_ref().unwrap()));
-            Ok(Outcome::Applied("done".into()))
-        });
-        assert_eq!(result.unwrap(), "done");
+        let bad = collection(5).assign(2).unwrap().remove(1);
+        let (result, calls, validated) = assign_with_refusals(&mut images, |path| path == bad);
+        result.unwrap();
+        assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [0, 1, 1]);
+        assert_ne!(calls[0].1, calls[2].1);
+        assert_eq!(validated, [2, 1]);
         assert_eq!(images.available(), 4);
     }
     #[test]
-    fn systemic_refusal_stops_with_the_original_error_and_keeps_images() {
-        for (count, attempts) in [(1000, 2), (2, 1)] {
+    fn several_refused_images_do_not_abort_two_monitors() {
+        let mut order = collection(8).assign(8).unwrap();
+        let good = [order.remove(5), order.remove(2)];
+        let mut images = collection(8);
+        let (result, calls, validated) =
+            assign_with_refusals(&mut images, |path| !good.iter().any(|g| g == path));
+        result.unwrap();
+        let mut shown: Vec<_> = calls
+            .iter()
+            .filter(|(_, path)| good.contains(path))
+            .collect();
+        shown.sort();
+        assert_eq!(shown.iter().map(|c| c.0).collect::<Vec<_>>(), [0, 1]);
+        assert_ne!(shown[0].1, shown[1].1);
+        assert_eq!(calls.len(), 6);
+        assert_eq!(validated, [2, 1, 1, 1, 1]);
+        assert_eq!(images.available(), 4);
+    }
+    #[test]
+    fn refusing_every_image_is_bounded_and_releases_them_all() {
+        let mut images = collection(1000);
+        let (result, calls, _) = assign_with_refusals(&mut images, |_| true);
+        assert_eq!(calls.len(), 5);
+        assert_eq!(
+            result.unwrap_err(),
+            format!("refused {}", calls[0].1.display())
+        );
+        assert_eq!(images.available(), 1000);
+    }
+    #[test]
+    fn small_collections_report_the_refusal_and_release_images() {
+        for (count, attempts) in [(2, 1), (3, 2)] {
             let mut images = collection(count);
-            let mut calls = 0;
-            let result = assign_wallpapers(&mut images, 2, |plan| {
-                calls += 1;
-                Ok(Outcome::Refused(plan[0].clone(), format!("error {calls}")))
-            });
-            assert_eq!(result.unwrap_err(), "error 1");
-            assert_eq!(calls, attempts);
+            let (result, calls, _) = assign_with_refusals(&mut images, |_| true);
+            assert!(result.unwrap_err().starts_with("refused"));
+            assert_eq!(calls.len(), attempts);
             assert_eq!(images.available(), count);
+            assert!(assign_with_refusals(&mut images, |_| false).0.is_ok());
         }
+    }
+    #[test]
+    fn other_failures_release_refused_images() {
+        let mut images = collection(5);
+        let mut calls = 0;
+        let result = assign_wallpapers(
+            &mut images,
+            2,
+            |_| Ok(Vec::new()),
+            |_, _| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(Some("refused".into()))
+                } else {
+                    Err("monitor detached".into())
+                }
+            },
+        );
+        assert_eq!(result.unwrap_err(), "monitor detached");
+        assert_eq!(images.available(), 5);
     }
     #[test]
     fn transient_read_failures_skip_an_image_without_rejecting_it() {
         for (transient, available) in [(true, 3), (false, 2)] {
             let mut images = collection(3);
             let mut skipped = None;
-            assign_wallpapers(&mut images, 2, |plan| {
-                if let Some(path) = &skipped {
-                    assert!(!plan.contains(path));
-                    return Ok(Outcome::Applied(String::new()));
-                }
-                let path = plan[0].clone();
-                skipped = Some(path.clone());
-                Ok(Outcome::Unusable(vec![Unusable { path, transient }]))
-            })
+            assign_wallpapers(
+                &mut images,
+                2,
+                |paths| {
+                    if skipped.is_some() {
+                        assert_eq!(paths.len(), 1);
+                        return Ok(Vec::new());
+                    }
+                    let path = paths[0].clone();
+                    skipped = Some(path.clone());
+                    Ok(vec![Unusable { path, transient }])
+                },
+                |_, _| Ok(None),
+            )
             .unwrap();
             assert_eq!(images.available(), available);
         }
