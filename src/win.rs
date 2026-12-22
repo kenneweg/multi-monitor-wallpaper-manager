@@ -1748,6 +1748,44 @@ fn seed() -> u64 {
         ^ std::process::id() as u64
 }
 
+/// Decode every configured image. An unreadable override is empty, but an unreadable
+/// default folder is an error when a monitor needs it.
+fn decode_folders(
+    config: &Config,
+    targets: &[(String, Resolution)],
+) -> Result<(Folders, String), String> {
+    let mut folders = Folders::default();
+    let mut rejected = String::new();
+    let mut default_error = None;
+    let unique: std::collections::BTreeSet<_> = config.folders().cloned().collect();
+    for folder in unique {
+        let mut bag = Collection::new(seed());
+        let files = scan_local(&folder).unwrap_or_else(|e| {
+            if folder == config.folder {
+                default_error = Some(e);
+            }
+            Default::default()
+        });
+        let paths: Vec<_> = files.keys().cloned().collect();
+        bag.reconcile(files);
+        for image in unsafe { unusable(&paths) }? {
+            bag.reject(&image.path);
+            rejected.push_str(&format!("rejected={}\n", image.path.display()));
+        }
+        folders.bags.insert(folder, bag);
+    }
+    match default_error {
+        Some(e)
+            if targets.iter().any(|(monitor, resolution)| {
+                folders.resolve(config, monitor, *resolution).0 == config.folder
+            }) =>
+        {
+            Err(e)
+        }
+        _ => Ok((folders, rejected)),
+    }
+}
+
 pub fn run() -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1828,21 +1866,8 @@ pub fn run() -> Result<(), String> {
     }
     if dry_run {
         normalize_config(&mut config);
-        let mut folders = Folders::default();
-        let mut rejected = String::new();
-        let unique: std::collections::BTreeSet<_> = config.folders().cloned().collect();
-        for folder in unique {
-            let mut bag = Collection::new(seed());
-            let files = scan_local(&folder).unwrap_or_default();
-            let paths: Vec<_> = files.keys().cloned().collect();
-            bag.reconcile(files);
-            for image in unsafe { unusable(&paths) }? {
-                bag.reject(&image.path);
-                rejected.push_str(&format!("rejected={}\n", image.path.display()));
-            }
-            folders.bags.insert(folder, bag);
-        }
         let targets = unsafe { attached_targets() }?;
+        let (mut folders, rejected) = decode_folders(&config, &targets)?;
         let mut plan = Vec::new();
         // Every image was decoded above.
         let fallbacks = assign_wallpapers(
@@ -2034,6 +2059,23 @@ mod tests {
         bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
         bmp[54] = 255;
         std::fs::write(default.join("good.bmp"), bmp).unwrap();
+        let mut unplugged = Config {
+            folder: root.join("Unplugged"),
+            ..Config::default()
+        };
+        unplugged.monitors.insert("covered".into(), default.clone());
+        let mut targets = vec![("covered".to_string(), FIXTURE)];
+        assert!(decode_folders(&unplugged, &targets).is_ok());
+        targets.push(("other".into(), FIXTURE));
+        assert_eq!(
+            decode_folders(&unplugged, &targets).err(),
+            scan_local(&unplugged.folder).err()
+        );
+        unplugged.folder = default.clone();
+        unplugged
+            .monitors
+            .insert("other".into(), root.join("Unplugged"));
+        assert!(decode_folders(&unplugged, &targets).is_ok());
         std::fs::write(invalid.join("bad.png"), b"corrupt").unwrap();
         let mut config = Config {
             folder: default.clone(),

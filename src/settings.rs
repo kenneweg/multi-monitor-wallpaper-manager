@@ -257,7 +257,6 @@ impl Editor {
         self.button("&Apply", APPLY, (548, 484, 92, 30))?;
         self.targets();
         self.rules();
-        self.rule_fields = self.current_rule_fields();
         self.place()?;
         let _ = SetFocus(Some(self.get(DEFAULT_FOLDER)));
         Ok(())
@@ -342,7 +341,7 @@ impl Editor {
         }
         self.font = next;
     }
-    unsafe fn targets(&self) {
+    unsafe fn targets(&mut self) {
         self.send(TARGET, CB_RESETCONTENT, 0);
         if self.send(SCOPE, CB_GETCURSEL, 0) == 0 {
             for (_, name) in &self.monitors {
@@ -366,7 +365,9 @@ impl Editor {
                 self.add_string(TARGET, CB_ADDSTRING, &resolution);
             }
         }
-        self.send(TARGET, CB_SETCURSEL, 0);
+        self.send(TARGET, CB_SETCURSEL, usize::MAX);
+        self.set_text(RULE_FOLDER, "");
+        self.rule_fields = self.current_rule_fields();
     }
     unsafe fn rules(&mut self) {
         self.send(RULES, LB_RESETCONTENT, 0);
@@ -406,8 +407,8 @@ impl Editor {
         if index < 0 {
             return;
         }
-        if let Some(rule) = self.rule_keys.get(index as usize) {
-            match rule {
+        if let Some(rule) = self.rule_keys.get(index as usize).cloned() {
+            match &rule {
                 Rule::Monitor(id) => {
                     self.send(SCOPE, CB_SETCURSEL, 0);
                     self.targets();
@@ -530,7 +531,12 @@ impl Editor {
                     );
                 }
             }
-            SCOPE if notification == CBN_SELCHANGE as u16 => self.targets(),
+            SCOPE
+                if notification == CBN_SELCHANGE as u16
+                    && self.send(SCOPE, CB_GETCURSEL, 0) != self.rule_fields.0 =>
+            {
+                self.targets()
+            }
             RULES if notification == LBN_SELCHANGE as u16 => self.select_rule(),
             SET_RULE => self.update_rule()?,
             REMOVE_RULE => {
@@ -547,8 +553,7 @@ impl Editor {
                         }
                     }
                     self.rules();
-                    self.set_text(RULE_FOLDER, "");
-                    self.rule_fields = self.current_rule_fields();
+                    self.targets();
                     self.set_text(STATUS, "Rule removed. Choose Apply or OK to save.");
                 }
             }
@@ -750,6 +755,77 @@ pub(super) unsafe fn run(owner: HWND, token: u64, hotkey: bool) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_rule_fields_entered_by_the_user_are_pending() {
+        unsafe {
+            let folder = std::env::temp_dir();
+            let mut config = Config::default();
+            config.monitors.insert("fixture".into(), folder.clone());
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(GetModuleHandleW(None).unwrap().into()),
+                None,
+            )
+            .unwrap();
+            let mut editor = Editor {
+                owner: HWND::default(),
+                token: 0,
+                hwnd,
+                snapshot: config.clone(),
+                startup: false,
+                config,
+                monitors: vec![("fixture".into(), "1: Fixture".into())],
+                rule_keys: Vec::new(),
+                controls: Vec::new(),
+                font: HFONT::default(),
+                close_after_apply: false,
+                rule_fields: Default::default(),
+                applying: None,
+            };
+            let none = (0, 0, 0, 0);
+            editor.control(w!("LISTBOX"), "", RULES, 0, none).unwrap();
+            editor.combo(SCOPE, false, none).unwrap();
+            editor.add_string(SCOPE, CB_ADDSTRING, "Monitor");
+            editor.add_string(SCOPE, CB_ADDSTRING, "Resolution");
+            editor.send(SCOPE, CB_SETCURSEL, 0);
+            editor.combo(TARGET, true, none).unwrap();
+            editor.edit("", RULE_FOLDER, none).unwrap();
+            editor.targets();
+            editor.rules();
+            assert_eq!(editor.text(TARGET), "");
+
+            editor.send(RULES, LB_SETCURSEL, 0);
+            editor.command(RULES, LBN_SELCHANGE as u16).unwrap();
+            assert_eq!(editor.text(TARGET), "1: Fixture");
+            assert_eq!(editor.text(RULE_FOLDER), folder.display().to_string());
+
+            editor.send(SCOPE, CB_SETCURSEL, 1);
+            editor.command(SCOPE, CBN_SELCHANGE as u16).unwrap();
+            assert_eq!(editor.text(TARGET), "");
+            assert_eq!(editor.text(RULE_FOLDER), "");
+            // The fixture has no interval field, so apply stops there once rules are accepted.
+            let accepted = "Interval must be 1..10080 minutes";
+            assert_eq!(editor.apply(true).unwrap_err(), accepted);
+            assert!(editor.config.resolutions.is_empty());
+
+            editor.set_text(TARGET, "1920x1080");
+            let message = editor.apply(true).unwrap_err();
+            assert_eq!(message, "Choose a folder for this override rule");
+            editor.set_text(RULE_FOLDER, &folder.display().to_string());
+            assert_eq!(editor.apply(true).unwrap_err(), accepted);
+            assert_eq!(editor.config.resolutions.len(), 1);
+            DestroyWindow(hwnd).unwrap();
+        }
+    }
     #[test]
     fn sent_editor_commands_wake_the_message_loop_without_visible_ui() {
         unsafe {
