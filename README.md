@@ -21,11 +21,11 @@ Stillshift 1.0.0 was sampled for 20 minutes after a rotation and opening/closing
 |---|---:|---:|---|
 | Idle private memory (median) | 3.73 MB | ≈203.88 MB | 54.7× lower |
 | Idle working set (median) | 19.14 MB | ≈198.22 MB | 10.4× lower |
-| Idle CPU | 0.0000% of one core | ≈1.2% of one core | ≈1.20 percentage points lower |
+| Idle CPU | below measurement resolution (no CPU time recorded in 20 minutes) | ≈1.2% of one core | too low to quantify |
 | Executable size | 0.505 MB | ≈13.44 MB (main executable) | 26.6× smaller |
 | Processes running | 1 | 4 | 3 fewer |
 
-Windows 11 x64, 2026-12-22 UTC, two monitors, the same local collection and an hourly schedule. Ordinary desktop use was permitted and activity was uncontrolled; no build or test ran during sampling. DisplayFusion Pro 9.8 was measured earlier at a different time and does much more than wallpapers. Its figures combine four original processes; Stillshift's app-only figures exclude the retained DisplayFusion service. See [exact counters, method and limitations](docs/benchmarks.md).
+Windows 11 x64, 2026-12-22 UTC, two monitors, the same local collection and an hourly schedule. Ordinary desktop use was permitted and activity was uncontrolled. No build or test ran during Stillshift's capture; DisplayFusion's baseline was measured earlier, at a different time, and included ordinary desktop and development activity. DisplayFusion Pro 9.8 does much more than wallpapers. Its figures combine four original processes; Stillshift's app-only figures exclude the retained DisplayFusion service. See [exact counters, method and limitations](docs/benchmarks.md).
 
 ## Install
 
