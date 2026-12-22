@@ -123,6 +123,7 @@ fn notify(text: &str) {
             MB_OK | MB_ICONINFORMATION,
         );
     }
+    EVENTS.fetch_and(!TRAY_EVENT, Ordering::Relaxed);
 }
 pub fn fatal(text: &str) {
     // Explicit report mode must stay non-interactive, including startup errors.
@@ -1255,7 +1256,12 @@ impl App {
         }
         Ok(true)
     }
-    fn finish_picker(&mut self) -> Result<(), String> {
+    fn finish_picker(&mut self, report: impl FnOnce(&str)) {
+        if let Err(e) = self.accept_picker() {
+            report(&e);
+        }
+    }
+    fn accept_picker(&mut self) -> Result<(), String> {
         let Some(mut picker) = self.picker.take() else {
             return Ok(());
         };
@@ -1435,8 +1441,7 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
     app.add_icon();
     if app.config.folder.as_os_str().is_empty() {
         if let Err(e) = app.command(2) {
-            app.error = Some(e);
-            app.show("");
+            notify(&e);
         }
     } else {
         let _ = app.rotate(false);
@@ -1494,10 +1499,7 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
                 None,
             );
         } else if app.picker.is_some() && index == app.watch.handles.len() {
-            if let Err(error) = app.finish_picker() {
-                app.error = Some(error);
-                app.show("");
-            }
+            app.finish_picker(notify);
         }
     }
     let _ = tray(hwnd, NIM_DELETE, "", "");
@@ -1539,6 +1541,51 @@ mod tests {
             .is_err()
         );
         assert!(decode_picker_reply(&vec![0; MAX_PICKER_REPLY + 1], 0).is_err());
+    }
+    #[test]
+    fn picker_failures_are_reported_without_changing_settings_or_status() {
+        let token = 7;
+        let finish = |app: &mut App, reply: Option<PickerResult>| {
+            let child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+            app.picker = Some(Picker { child, token });
+            if let Some(reply) = reply {
+                let data = encode_picker_reply(token, reply);
+                let packet = COPYDATASTRUCT {
+                    dwData: PICKER_DATA,
+                    cbData: data.len() as u32,
+                    lpData: data.as_ptr().cast_mut().cast(),
+                };
+                let packet = LPARAM(&packet as *const COPYDATASTRUCT as isize);
+                let accepted = unsafe { wndproc(HWND::default(), WM_COPYDATA, WPARAM(0), packet) };
+                assert_eq!(accepted, LRESULT(1));
+            }
+            let mut reported = None;
+            app.finish_picker(|text| reported = Some(text.to_owned()));
+            assert!(app.picker.is_none());
+            reported
+        };
+        for folder in ["", r"C:\Pictures"] {
+            let config = Config {
+                folder: folder.into(),
+                paused: true,
+                ..Config::default()
+            };
+            let mut app = App::new(config, HWND::default());
+            let status = app.status();
+            let network = PathBuf::from(r"\\server\share");
+            assert_eq!(
+                finish(&mut app, Some(Err("Picker unavailable".into()))).as_deref(),
+                Some("Picker unavailable")
+            );
+            assert_eq!(
+                finish(&mut app, Some(Ok(Some(network.clone())))),
+                local_folder(&network).err()
+            );
+            assert!(finish(&mut app, None).is_some());
+            assert_eq!(finish(&mut app, Some(Ok(None))), None);
+            assert_eq!(app.config.folder, Path::new(folder));
+            assert_eq!(app.status(), status);
+        }
     }
     #[test]
     fn local_paths_reject_network_and_relative_paths() {

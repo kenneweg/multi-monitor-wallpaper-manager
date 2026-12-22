@@ -11,7 +11,7 @@ MB means 1,000,000 bytes. The README rounds these exact counters; each displayed
 | Idle private memory (median) | 3.90 MB | ≈203.88 MB | 52.2× lower |
 | Idle working set (median) | 21.18 MB | ≈198.22 MB | 9.4× lower |
 | Idle CPU | 0.0026% of one core | ≈1.2% of one core | ≈1.20 percentage points lower |
-| Executable size | 0.390 MB | ≈13.44 MB (main executable) | 34.5× smaller |
+| Executable size | 0.389 MB | ≈13.44 MB (main executable) | 34.5× smaller |
 | Processes running | 1 (+ 1 retained DF service) | 4 | 2 fewer total |
 
 Windows 11 Pro x64, 2026-12-22 UTC, same local collection, two attached monitors and an hourly schedule. The apps were measured at different times. Stillshift was sampled after native picker acceptance/cancellation, actual tray and hotkey use, and repeated rotations. The desktop was available for normal use; interaction was not controlled or recorded. No build or additional test ran during Stillshift's 20-minute capture. DisplayFusion's baseline included ordinary desktop/development activity. DisplayFusion Pro 9.8 provides much more than wallpaper rotation, so this is a migration comparison, not a feature-equivalent comparison.
@@ -32,7 +32,7 @@ The Stillshift capture ran from 2026-12-22T17:36:41.7663023Z to 2026-12-22T17:56
 
 The protected DisplayFusion service could not be stopped without administrator rights and remains running. It is **not eliminated memory**. Stillshift plus that service had median combined private bytes of 41,279,488 (41.28 MB), a 4.9× reduction versus the original four-process set. The process-count row includes that retained service. Summed working sets can double-count shared pages.
 
-The final Stillshift executable is **389,632 bytes** (optimized Windows x64, static CRT). DisplayFusion's main executable was **13,443,008 bytes**; all four executable files totaled **25,661,712 bytes**, excluding DLLs and installation assets. The table compares the main executable only.
+The final Stillshift executable is **389,120 bytes** (optimized Windows x64, static CRT). DisplayFusion's main executable was **13,443,008 bytes**; all four executable files totaled **25,661,712 bytes**, excluding DLLs and installation assets. The table compares the main executable only.
 
 ## Picker memory regression and fix
 
