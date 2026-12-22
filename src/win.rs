@@ -3,7 +3,10 @@
 use std::{
     ffi::{OsStr, OsString},
     os::windows::ffi::{OsStrExt, OsStringExt},
+    os::windows::io::AsRawHandle,
     path::{Path, PathBuf},
+    process::{Child, Command},
+    sync::Mutex,
     sync::atomic::{AtomicU32, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -13,7 +16,10 @@ use windows::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*, Imaging::*},
         Storage::FileSystem::*,
-        System::{Com::*, LibraryLoader::*, ProcessStatus::*, Registry::*, Threading::*},
+        System::{
+            Com::*, DataExchange::COPYDATASTRUCT, LibraryLoader::*, ProcessStatus::*, Registry::*,
+            Threading::*,
+        },
         UI::{
             Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*,
             WindowsAndMessaging::*,
@@ -26,6 +32,9 @@ const CLASS: PCWSTR = w!("Stillshift.EventWindow.v1");
 const TRAY: u32 = WM_APP + 1;
 static TASKBAR_MESSAGE: AtomicU32 = AtomicU32::new(0);
 const NEXT: u32 = WM_APP + 2;
+const PICKER_DATA: usize = 0x53535031;
+const MAX_PICKER_REPLY: usize = 131072;
+static PICKER_REPLY: Mutex<Option<Vec<u8>>> = Mutex::new(None);
 /// Window procedure and hook callbacks only record events here. Nested modal loops
 /// dispatch to the same procedure, so the main loop still sees them afterwards.
 static EVENTS: AtomicU32 = AtomicU32::new(0);
@@ -119,6 +128,9 @@ pub fn fatal(text: &str) {
     // Explicit report mode must stay non-interactive, including startup errors.
     let mut args = std::env::args_os();
     while let Some(arg) = args.next() {
+        if arg == "--picker-child" {
+            return; // The resident reports helper failures; never leave an orphan error dialog.
+        }
         if arg == "--report" {
             if let Some(path) = args.next() {
                 let _ = std::fs::write(path, format!("error={text}\n"));
@@ -179,6 +191,23 @@ impl Watch {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match message {
+        WM_COPYDATA if lp.0 != 0 => {
+            let data = &*(lp.0 as *const COPYDATASTRUCT);
+            if data.dwData == PICKER_DATA
+                && data.cbData as usize <= MAX_PICKER_REPLY
+                && data.cbData >= 9
+                && !data.lpData.is_null()
+            {
+                // WM_COPYDATA memory belongs to the sender and expires on return.
+                let bytes =
+                    std::slice::from_raw_parts(data.lpData.cast::<u8>(), data.cbData as usize);
+                if let Ok(mut reply) = PICKER_REPLY.lock() {
+                    *reply = Some(bytes.to_vec());
+                    return LRESULT(1);
+                }
+            }
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE => {
             record(DISPLAY_EVENT);
             LRESULT(0)
@@ -691,7 +720,104 @@ unsafe fn process_cpu_ticks() -> Result<u64, String> {
     let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
     Ok(ticks(kernel) + ticks(user))
 }
-unsafe fn choose_folder(owner: HWND) -> Result<Option<PathBuf>, String> {
+type PickerResult = Result<Option<PathBuf>, String>;
+
+fn encode_picker_reply(token: u64, result: PickerResult) -> Vec<u8> {
+    let (status, text): (u8, Vec<u16>) = match result {
+        Ok(None) => (0, Vec::new()),
+        Ok(Some(path)) => (1, path.as_os_str().encode_wide().collect()),
+        Err(error) => (2, error.encode_utf16().collect()),
+    };
+    let mut data = token.to_le_bytes().to_vec();
+    data.push(status);
+    data.extend(text.into_iter().flat_map(u16::to_le_bytes));
+    data
+}
+
+fn decode_picker_reply(data: &[u8], token: u64) -> Result<PickerResult, String> {
+    if data.len() < 9
+        || data.len() > MAX_PICKER_REPLY
+        || (data.len() - 9) % 2 != 0
+        || data[..8] != token.to_le_bytes()
+    {
+        return Err("Invalid folder picker response".into());
+    }
+    let text: Vec<u16> = data[9..]
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    match data[8] {
+        0 if text.is_empty() => Ok(Ok(None)),
+        1 if !text.is_empty() && !text.contains(&0) => {
+            Ok(Ok(Some(OsString::from_wide(&text).into())))
+        }
+        2 => Ok(Err(String::from_utf16(&text).map_err(err)?)),
+        _ => Err("Invalid folder picker response".into()),
+    }
+}
+
+struct Picker {
+    child: Child,
+    token: u64,
+}
+impl Picker {
+    fn start(owner: HWND) -> Result<Self, String> {
+        *PICKER_REPLY.lock().map_err(err)? = None;
+        let token = seed();
+        let child = Command::new(std::env::current_exe().map_err(err)?)
+            .arg("--picker-child")
+            .arg((owner.0 as usize).to_string())
+            .arg(token.to_string())
+            .spawn()
+            .map_err(err)?;
+        // The tray click grants foreground permission; pass it only to our helper.
+        unsafe {
+            let _ = AllowSetForegroundWindow(child.id());
+        }
+        Ok(Self { child, token })
+    }
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.child.as_raw_handle())
+    }
+}
+impl Drop for Picker {
+    fn drop(&mut self) {
+        // Resident exit must not leave a detached picker or a zombie process.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+unsafe fn picker_child(owner: HWND, token: u64) -> Result<(), String> {
+    // No owner window: a modal child must not disable the resident's message window.
+    let data = encode_picker_reply(token, choose_folder(None));
+    if data.len() > MAX_PICKER_REPLY {
+        return Err("Folder picker response too large".into());
+    }
+    let packet = COPYDATASTRUCT {
+        dwData: PICKER_DATA,
+        cbData: data.len() as u32,
+        lpData: data.as_ptr().cast_mut().cast(),
+    };
+    let mut accepted = 0;
+    if SendMessageTimeoutW(
+        owner,
+        WM_COPYDATA,
+        WPARAM(0),
+        LPARAM((&packet as *const COPYDATASTRUCT) as isize),
+        SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
+        5000,
+        Some(&mut accepted),
+    )
+    .0 == 0
+        || accepted == 0
+    {
+        return Err("Folder picker owner is unavailable".into());
+    }
+    Ok(())
+}
+
+unsafe fn choose_folder(owner: Option<HWND>) -> Result<Option<PathBuf>, String> {
     let _com = Com::new()?;
     let dialog: IFileOpenDialog =
         CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(err)?;
@@ -707,7 +833,7 @@ unsafe fn choose_folder(owner: HWND) -> Result<Option<PathBuf>, String> {
     dialog
         .SetTitle(w!("Stillshift — choose a local wallpaper folder"))
         .map_err(err)?;
-    match dialog.Show(Some(owner)) {
+    match dialog.Show(owner) {
         Ok(()) => (),
         Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(None),
         Err(e) => return Err(err(e)),
@@ -903,6 +1029,7 @@ struct App {
     folder_unavailable: bool,
     error: Option<String>,
     last_change_ms: Option<u128>,
+    picker: Option<Picker>,
 }
 impl App {
     fn new(config: Config, hwnd: HWND) -> Self {
@@ -920,6 +1047,7 @@ impl App {
             folder_unavailable: false,
             error: None,
             last_change_ms: None,
+            picker: None,
         }
     }
     fn status(&self) -> String {
@@ -1091,11 +1219,8 @@ impl App {
         match id {
             1 => self.next()?,
             2 => {
-                if let Some(folder) = unsafe { choose_folder(self.hwnd) }? {
-                    self.configure(|config| config.folder = folder)?;
-                    self.collection = Collection::new(seed());
-                    self.refresh();
-                    self.rotate(false)?;
+                if self.picker.is_none() {
+                    self.picker = Some(Picker::start(self.hwnd)?);
                 }
             }
             3 => {
@@ -1130,6 +1255,28 @@ impl App {
         }
         Ok(true)
     }
+    fn finish_picker(&mut self) -> Result<(), String> {
+        let Some(mut picker) = self.picker.take() else {
+            return Ok(());
+        };
+        picker.child.wait().map_err(err)?;
+        let data = PICKER_REPLY
+            .lock()
+            .map_err(err)?
+            .take()
+            .ok_or("Folder picker exited without a response")?;
+        if let Some(folder) = decode_picker_reply(&data, picker.token)?? {
+            local_folder(&folder)?;
+            if !folder.is_dir() {
+                return Err("Selected folder is unavailable".into());
+            }
+            self.configure(|config| config.folder = folder)?;
+            self.collection = Collection::new(seed());
+            self.refresh();
+            self.rotate(false)?;
+        }
+        Ok(())
+    }
 }
 fn seed() -> u64 {
     SystemTime::now()
@@ -1144,6 +1291,14 @@ pub fn run() -> Result<(), String> {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).map_err(err)?;
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--picker-child") {
+        if args.len() != 3 {
+            return Err("Invalid folder picker launch".into());
+        }
+        let owner = args[1].parse::<usize>().map_err(err)?;
+        let token = args[2].parse::<u64>().map_err(err)?;
+        return unsafe { picker_child(HWND(owner as *mut _), token) };
+    }
     let mut report = None;
     let mut folder = None;
     let mut minutes = None;
@@ -1318,7 +1473,10 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
             }
             continue;
         }
-        let handles: Vec<HANDLE> = app.watch.handles.iter().map(|h| h.0).collect();
+        let mut handles: Vec<HANDLE> = app.watch.handles.iter().map(|h| h.0).collect();
+        if let Some(picker) = &app.picker {
+            handles.push(picker.handle());
+        }
         let wait =
             MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
         if wait == WAIT_FAILED {
@@ -1335,6 +1493,11 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
                 if app.topology_pending { 1500 } else { 500 },
                 None,
             );
+        } else if app.picker.is_some() && index == app.watch.handles.len() {
+            if let Err(error) = app.finish_picker() {
+                app.error = Some(error);
+                app.show("");
+            }
         }
     }
     let _ = tray(hwnd, NIM_DELETE, "", "");
@@ -1346,6 +1509,37 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn picker_messages_round_trip_unicode_cancel_and_failure() {
+        let token = 42;
+        let path = PathBuf::from("C:\\Pictures\\雪 🏞\\wallpapers");
+        let selected = encode_picker_reply(token, Ok(Some(path.clone())));
+        assert_eq!(
+            decode_picker_reply(&selected, token).unwrap().unwrap(),
+            Some(path)
+        );
+        let canceled = encode_picker_reply(token, Ok(None));
+        assert_eq!(
+            decode_picker_reply(&canceled, token).unwrap().unwrap(),
+            None
+        );
+        let failed = encode_picker_reply(token, Err("Picker unavailable".into()));
+        assert_eq!(
+            decode_picker_reply(&failed, token).unwrap().unwrap_err(),
+            "Picker unavailable"
+        );
+        assert!(decode_picker_reply(&selected, token + 1).is_err());
+        assert!(decode_picker_reply(&selected[..selected.len() - 1], token).is_err());
+        assert!(decode_picker_reply(&[], token).is_err());
+        assert!(
+            decode_picker_reply(
+                &encode_picker_reply(token, Ok(Some(PathBuf::from("bad\0path")))),
+                token
+            )
+            .is_err()
+        );
+        assert!(decode_picker_reply(&vec![0; MAX_PICKER_REPLY + 1], 0).is_err());
+    }
     #[test]
     fn local_paths_reject_network_and_relative_paths() {
         for path in [

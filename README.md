@@ -10,6 +10,20 @@ Stillshift puts a different wallpaper on each monitor and changes them together 
 - Optional fullscreen pause and launch at login. No fullscreen or folder polling.
 - Single Windows x64 executable; no administrator privileges needed.
 
+## Benchmarks
+
+| Metric | Stillshift | DisplayFusion | Difference |
+|---|---:|---:|---|
+| Idle private memory (median) | 3.90 MB | ≈203.88 MB | 52.2× lower |
+| Idle working set (median) | 21.18 MB | ≈198.22 MB | 9.4× lower |
+| Idle CPU | 0.0026% of one core | ≈1.2% of one core | ≈1.20 percentage points lower |
+| Executable size | 0.390 MB | ≈13.44 MB (main executable) | 34.5× smaller |
+| Processes running | 1 (+ 1 retained DF service) | 4 | 2 fewer total |
+
+Measured on Windows 11 Pro x64 on 2026-12-22 UTC with the same folder, two monitors and an hourly schedule: Stillshift for 20 minutes after picker use and rotation, DisplayFusion Pro 9.8 for 21.1 minutes at a different time.
+DisplayFusion does much more than wallpapers, and its memory and CPU figures combine all four processes; Stillshift's figures exclude the retained DisplayFusion service (37.31 MB private).
+Desktop activity was uncontrolled; see [method, exact figures and sampler scripts](docs/benchmarks.md), including the retained-service cost and the missed 100× memory target.
+
 ## Install
 
 Download `stillshift.exe` and `SHA256SUMS.txt` from [Releases](https://github.com/kenneweg/multi-monitor-wallpaper-manager/releases) when a version is available. Verify with `Get-FileHash .\stillshift.exe -Algorithm SHA256`. The binary is unsigned; Windows may display SmartScreen reputation warnings.
