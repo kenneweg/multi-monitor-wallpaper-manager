@@ -49,6 +49,7 @@ Filename: "{app}\stillshift.exe"; Description: "Launch Stillshift"; Flags: nowai
 [Code]
 var
   WasRunning: Boolean;
+  StartupInitialized: Boolean;
 
 function CloseStillshift: Boolean;
 var
@@ -64,6 +65,32 @@ begin
     Sleep(50);
   end;
   Result := False;
+end;
+
+function TasksRequested: Boolean;
+var
+  Index: Integer;
+  Parameter: String;
+begin
+  Result := False;
+  for Index := 1 to ParamCount do begin
+    Parameter := Uppercase(ParamStr(Index));
+    if (Pos('/TASKS=', Parameter) = 1) or (Pos('/MERGETASKS=', Parameter) = 1) then
+      Result := True;
+  end;
+end;
+
+{ Silent installs also pass through this page. An existing copy keeps the startup choice
+  made in the app, whatever the previous installer run selected. }
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID <> wpSelectTasks) or StartupInitialized then exit;
+  StartupInitialized := True;
+  if TasksRequested or not FileExists(AddBackslash(WizardDirValue) + 'stillshift.exe') then exit;
+  if RegValueExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Stillshift') then
+    WizardSelectTasks('startup')
+  else
+    WizardSelectTasks('!startup');
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -90,15 +117,14 @@ begin
   end;
 end;
 
-function InitializeUninstall: Boolean;
-begin
-  Result := CloseStillshift;
-  if not Result then
-    SuppressibleMsgBox('Stillshift could not close cleanly. Exit it from the tray and retry uninstall.', mbError, MB_OK, IDOK);
-end;
-
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
+  { This step follows the confirmation, so answering No leaves the app running. }
+  if CurUninstallStep = usAppMutexCheck then
+    if not CloseStillshift then begin
+      SuppressibleMsgBox('Stillshift could not close cleanly. Exit it from the tray and retry uninstall.', mbError, MB_OK, IDOK);
+      Abort;
+    end;
   if CurUninstallStep = usPostUninstall then begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Stillshift');
     { Silent uninstall always retains preferences. Never delete a wallpaper folder. }

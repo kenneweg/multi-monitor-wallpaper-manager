@@ -114,6 +114,39 @@ impl Config {
             .chain(self.monitors.values())
             .chain(self.resolutions.values())
     }
+    /// Apply only what an editor changed since its snapshot, and list newly set folders.
+    /// Pausing is not editable there, so it always keeps its current value.
+    pub fn merge(&self, snapshot: &Self, edited: Self) -> (Self, Vec<PathBuf>) {
+        let mut changed = Vec::new();
+        let mut merged = self.clone();
+        if edited.folder != snapshot.folder {
+            changed.push(edited.folder.clone());
+            merged.folder = edited.folder;
+        }
+        if edited.minutes != snapshot.minutes {
+            merged.minutes = edited.minutes;
+        }
+        if edited.fullscreen_pause != snapshot.fullscreen_pause {
+            merged.fullscreen_pause = edited.fullscreen_pause;
+        }
+        if edited.fit != snapshot.fit {
+            merged.fit = edited.fit;
+        }
+        fn new_rules<K: Ord>(
+            old: &BTreeMap<K, PathBuf>,
+            new: &BTreeMap<K, PathBuf>,
+        ) -> Vec<PathBuf> {
+            new.iter()
+                .filter(|(key, path)| old.get(key) != Some(path))
+                .map(|(_, path)| path.clone())
+                .collect()
+        }
+        changed.extend(new_rules(&snapshot.monitors, &edited.monitors));
+        changed.extend(new_rules(&snapshot.resolutions, &edited.resolutions));
+        merged.monitors = edited.monitors;
+        merged.resolutions = edited.resolutions;
+        (merged, changed)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -247,39 +280,23 @@ impl Collection {
     pub fn release(&mut self, path: &PathBuf) {
         self.bad.remove(path);
     }
-    /// Return the valid, unapplied members of a failed plan.
-    pub fn return_unapplied(&mut self, plan: Vec<PathBuf>) {
-        for path in plan {
-            if self.files.contains_key(&path)
-                && !self.bad.contains_key(&path)
-                && !self.remaining.contains(&path)
-            {
-                self.remaining.push(path);
-            }
+    /// Return a valid, unapplied member of a failed plan.
+    fn return_unapplied(&mut self, path: PathBuf) {
+        if self.files.contains_key(&path)
+            && !self.bad.contains_key(&path)
+            && !self.remaining.contains(&path)
+        {
+            self.remaining.push(path);
         }
     }
     pub fn available(&self) -> usize {
         self.files.len() - self.bad.len()
     }
-    pub fn files_contains(&self, path: &std::path::Path) -> bool {
-        self.files.contains_key(path)
-    }
     pub fn total(&self) -> usize {
         self.files.len()
     }
-    /// Does not consume anything if there are too few usable files.
-    /// At a cycle boundary deferred duplicates stay in the next bag.
-    pub fn assign(&mut self, monitors: usize) -> Result<Vec<PathBuf>, String> {
-        if monitors > self.available() {
-            return Err(NOT_ENOUGH.into());
-        }
-        let mut result = Vec::with_capacity(monitors);
-        while result.len() < monitors {
-            result.push(self.draw(&result)?);
-        }
-        Ok(result)
-    }
     /// Take one image that is not already in the plan.
+    /// At a cycle boundary deferred duplicates stay in the next bag.
     pub fn draw(&mut self, plan: &[PathBuf]) -> Result<PathBuf, String> {
         if self.remaining.is_empty() {
             self.remaining = self
@@ -311,8 +328,7 @@ impl Collection {
     }
 }
 
-/// One shuffle bag per distinct, normalized folder. The caller supplies file identity
-/// (Windows volume + file index) so hard links and differently cased paths also collide.
+/// One shuffle bag per distinct, normalized folder.
 #[derive(Default)]
 pub struct Folders {
     pub bags: BTreeMap<PathBuf, Collection>,
@@ -331,130 +347,102 @@ impl Folders {
             (rule.to_owned(), false)
         }
     }
-    pub fn plan(
-        &mut self,
-        folders: &[PathBuf],
-        identity: impl Fn(&std::path::Path) -> String,
-    ) -> Result<Vec<PathBuf>, String> {
-        self.plan_reserved(folders, &[], identity)
-    }
-    pub fn plan_reserved(
-        &mut self,
-        folders: &[PathBuf],
-        shown: &[PathBuf],
-        identity: impl Fn(&std::path::Path) -> String,
-    ) -> Result<Vec<PathBuf>, String> {
-        let mut choices = Vec::new();
-        for (index, folder) in folders.iter().enumerate() {
-            if let Some(path) = shown.get(index) {
-                choices.push(vec![(identity(path), path.clone())]);
-                continue;
-            }
-            let bag = self.bags.get_mut(folder).ok_or(NOT_ENOUGH)?;
-            if bag.remaining.is_empty() {
-                bag.remaining = bag
-                    .files
-                    .keys()
-                    .filter(|p| !bag.bad.contains_key(*p))
-                    .cloned()
-                    .collect();
-                bag.shuffle();
-            }
-            let mut candidates: Vec<PathBuf> = bag.remaining.iter().rev().cloned().collect();
-            // Cross-monitor exclusions can require an early cycle boundary.
-            candidates.extend(
-                bag.files
-                    .keys()
-                    .filter(|p| !bag.bad.contains_key(*p) && !bag.remaining.contains(p))
-                    .cloned(),
-            );
-            choices.push(
-                candidates
-                    .into_iter()
-                    .map(|p| (identity(&p), p))
-                    .collect::<Vec<_>>(),
-            );
+    fn reject(&mut self, folder: &PathBuf, path: &PathBuf) {
+        if let Some(bag) = self.bags.get_mut(folder) {
+            bag.reject(path);
         }
-        fn place(
-            i: usize,
-            choices: &[Vec<(String, PathBuf)>],
-            owners: &mut BTreeMap<String, usize>,
-            selected: &mut [Option<PathBuf>],
-            visited: &mut Vec<usize>,
-        ) -> bool {
-            if visited.contains(&i) {
-                return false;
-            }
-            visited.push(i);
-            for (key, path) in &choices[i] {
-                if let Some(previous) = owners.get(key).copied() {
-                    if !place(previous, choices, owners, selected, visited) {
-                        continue;
+    }
+    fn draw(&mut self, folder: &PathBuf, plan: &[PathBuf]) -> Result<PathBuf, String> {
+        self.bags.get_mut(folder).ok_or(NOT_ENOUGH)?.draw(plan)
+    }
+}
+
+pub struct Unusable {
+    pub path: PathBuf,
+    /// A read failure such as a sharing violation, not a verdict on the image data.
+    pub transient: bool,
+}
+/// Assign one image per monitor, replacing unusable and refused images in place.
+/// `set` returns the Windows error when it refuses an image, or fails the rotation.
+/// Refused images stay rejected only if the rotation succeeds; corrupt ones always do.
+/// Returns the override folder of each monitor that fell back to the default.
+pub fn assign_wallpapers(
+    config: &Config,
+    folders: &mut Folders,
+    targets: &[(String, Resolution)],
+    mut unusable: impl FnMut(&[PathBuf]) -> Result<Vec<Unusable>, String>,
+    mut set: impl FnMut(usize, &std::path::Path) -> Result<Option<String>, String>,
+) -> Result<Vec<PathBuf>, String> {
+    let count = targets.len();
+    let mut rules = vec![(PathBuf::new(), false); count];
+    let mut plan = vec![PathBuf::new(); count];
+    let mut unchecked: Vec<usize> = (0..count).collect();
+    let mut applied = 0;
+    let mut transient = Vec::new();
+    let mut refused = Vec::new();
+    let mut refusal = None;
+    let result = loop {
+        if let Err(e) = unchecked.iter().try_for_each(|&i| {
+            let (monitor, resolution) = &targets[i];
+            rules[i] = folders.resolve(config, monitor, *resolution);
+            folders.draw(&rules[i].0, &plan).map(|path| plan[i] = path)
+        }) {
+            break Err(refusal.unwrap_or(e));
+        }
+        if !unchecked.is_empty() {
+            let candidates: Vec<_> = unchecked.iter().map(|&i| plan[i].clone()).collect();
+            let bad = match unusable(&candidates) {
+                Ok(bad) => bad,
+                Err(e) => break Err(e),
+            };
+            unchecked.retain(|&i| {
+                let Some(image) = bad.iter().find(|image| image.path == plan[i]) else {
+                    return false;
+                };
+                folders.reject(&rules[i].0, &plan[i]);
+                if image.transient {
+                    transient.push((rules[i].0.clone(), plan[i].clone()));
+                }
+                true
+            });
+        } else if applied == count {
+            break Ok(());
+        } else {
+            match set(applied, &plan[applied]) {
+                Ok(None) => applied += 1,
+                Ok(Some(e)) => {
+                    folders.reject(&rules[applied].0, &plan[applied]);
+                    refused.push((rules[applied].0.clone(), plan[applied].clone()));
+                    let first = refusal.get_or_insert(e);
+                    if refused.len() == count + 3 {
+                        break Err(first.clone());
                     }
+                    unchecked.push(applied);
                 }
-                owners.insert(key.clone(), i);
-                selected[i] = Some(path.clone());
-                return true;
-            }
-            false
-        }
-        let mut owners = BTreeMap::new();
-        let mut selected = vec![None; folders.len()];
-        let mut unique = true;
-        for i in 0..folders.len() {
-            if !place(i, &choices, &mut owners, &mut selected, &mut Vec::new()) {
-                unique = false;
+                Err(e) => break Err(e),
             }
         }
-        if !unique {
-            // Only cross-folder duplicates are permissible when a unique assignment
-            // does not exist; a shared folder still requires distinct images.
-            for i in 0..folders.len() {
-                if selected[i].is_some() {
-                    continue;
-                }
-                selected[i] = choices[i]
-                    .iter()
-                    .find(|(key, _)| {
-                        !(0..folders.len()).any(|j| {
-                            folders[j] == folders[i]
-                                && selected[j].as_ref().is_some_and(|p| identity(p) == *key)
-                        })
-                    })
-                    .map(|(_, path)| path.clone());
-                if selected[i].is_none() {
-                    return Err(NOT_ENOUGH.into());
-                }
+    };
+    if result.is_err() {
+        for ((folder, _), path) in rules.iter().zip(plan).skip(applied) {
+            if let Some(bag) = folders.bags.get_mut(folder) {
+                bag.return_unapplied(path);
             }
         }
-        let result: Vec<_> = selected
-            .into_iter()
-            .collect::<Option<_>>()
-            .ok_or(NOT_ENOUGH)?;
-        for (folder, path) in folders.iter().zip(&result).skip(shown.len()) {
-            let bag = self.bags.get_mut(folder).unwrap();
-            if !bag.remaining.contains(path) {
-                let deferred = std::mem::take(&mut bag.remaining);
-                bag.remaining = bag
-                    .files
-                    .keys()
-                    .filter(|p| !bag.bad.contains_key(*p) && !deferred.contains(p))
-                    .cloned()
-                    .collect();
-                bag.shuffle();
-                bag.remaining.extend(deferred);
-            }
-            bag.remaining.retain(|p| p != path);
-        }
-        Ok(result)
+        transient.append(&mut refused);
     }
-    pub fn return_plan(&mut self, folders: &[PathBuf], plan: Vec<PathBuf>) {
-        for (folder, path) in folders.iter().zip(plan) {
-            if let Some(bag) = self.bags.get_mut(folder) {
-                bag.return_unapplied(vec![path]);
-            }
+    for (folder, path) in &transient {
+        if let Some(bag) = folders.bags.get_mut(folder) {
+            bag.release(path);
         }
     }
+    result?;
+    Ok(targets
+        .iter()
+        .zip(rules)
+        .filter(|(_, (_, fallback))| *fallback)
+        .map(|((monitor, resolution), _)| config.folder_for(monitor, *resolution).to_owned())
+        .collect())
 }
 
 pub fn supported(path: &std::path::Path) -> bool {
@@ -467,6 +455,9 @@ pub fn supported(path: &std::path::Path) -> bool {
         .any(|ext| e.eq_ignore_ascii_case(ext))
     })
 }
+#[cfg(windows)]
+const REPARSE_POINT: u32 = 0x400;
+/// Directory enumeration only: no image is opened, and reparse points are skipped.
 pub fn scan(folder: &std::path::Path) -> std::io::Result<BTreeMap<PathBuf, Stamp>> {
     let mut result = BTreeMap::new();
     for entry in std::fs::read_dir(folder)? {
@@ -477,6 +468,10 @@ pub fn scan(folder: &std::path::Path) -> std::io::Result<BTreeMap<PathBuf, Stamp
             continue;
         }
         if let Ok(meta) = entry.metadata() {
+            #[cfg(windows)]
+            if std::os::windows::fs::MetadataExt::file_attributes(&meta) & REPARSE_POINT != 0 {
+                continue;
+            }
             if meta.is_file() {
                 result.insert(
                     entry.path(),
@@ -510,9 +505,379 @@ pub fn covers_monitor(window: Bounds, monitor: Bounds) -> bool {
         && window.bottom >= monitor.bottom
 }
 
+/// Scale logical pixels, rounding to the nearest physical pixel.
+pub fn scaled(value: i32, dpi: u32) -> i32 {
+    (value * dpi as i32 + 48) / 96
+}
+/// Place a window of fixed logical content entirely inside a work area. Returns its
+/// rectangle and the layout DPI, reduced only when the content would not fit.
+pub fn fit_window(
+    origin: (i32, i32),
+    frame: (i32, i32),
+    content: (i32, i32),
+    work: Bounds,
+    dpi: u32,
+) -> (Bounds, u32) {
+    let room = |space: i32, frame: i32, content: i32| ((space - frame) * 96 / content).max(1);
+    let layout = dpi
+        .min(room(work.right - work.left, frame.0, content.0) as u32)
+        .min(room(work.bottom - work.top, frame.1, content.1) as u32);
+    let width = scaled(content.0, layout) + frame.0;
+    let height = scaled(content.1, layout) + frame.1;
+    let left = origin.0.min(work.right - width).max(work.left);
+    let top = origin.1.min(work.bottom - height).max(work.top);
+    let window = Bounds {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    };
+    (window, layout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl Collection {
+        fn assign(&mut self, count: usize) -> Result<Vec<PathBuf>, String> {
+            (0..count).try_fold(Vec::new(), |mut plan, _| {
+                plan.push(self.draw(&plan)?);
+                Ok(plan)
+            })
+        }
+    }
+    const SCREEN: Resolution = Resolution {
+        width: 1920,
+        height: 1080,
+    };
+    /// One bag per monitor rule; `rules` names the override folder of each monitor.
+    fn setup(
+        bags: &[(&str, usize)],
+        rules: &[&str],
+    ) -> (Config, Folders, Vec<(String, Resolution)>) {
+        let mut config = Config {
+            folder: "default".into(),
+            ..Config::default()
+        };
+        let mut folders = Folders::default();
+        for (seed, (name, count)) in bags.iter().enumerate() {
+            let mut bag = Collection::new(seed as u64 + 3);
+            bag.reconcile(
+                files(*count)
+                    .into_iter()
+                    .map(|(path, stamp)| (PathBuf::from(name).join(path), stamp))
+                    .collect(),
+            );
+            folders.bags.insert(name.into(), bag);
+        }
+        let mut targets = Vec::new();
+        for (index, rule) in rules.iter().enumerate() {
+            if *rule != "default" {
+                config.monitors.insert(index.to_string(), rule.into());
+            }
+            targets.push((index.to_string(), SCREEN));
+        }
+        (config, folders, targets)
+    }
+    type SetCalls = Vec<(usize, PathBuf)>;
+    /// Refuse the named images on two monitors; return the result, set calls and
+    /// validated batch sizes.
+    fn assign_with_refusals(
+        folders: &mut Folders,
+        refuse: impl Fn(&std::path::Path) -> bool,
+    ) -> (Result<Vec<PathBuf>, String>, SetCalls, Vec<usize>) {
+        let (config, _, targets) = setup(&[], &["default"; 2]);
+        let mut calls = Vec::new();
+        let mut validated = Vec::new();
+        let result = assign_wallpapers(
+            &config,
+            folders,
+            &targets,
+            |paths| {
+                validated.push(paths.len());
+                Ok(Vec::new())
+            },
+            |monitor, path| {
+                calls.push((monitor, path.to_path_buf()));
+                Ok(refuse(path).then(|| format!("refused {}", path.display())))
+            },
+        );
+        (result, calls, validated)
+    }
+    fn default_images(count: usize) -> Folders {
+        setup(&[("default", count)], &[]).1
+    }
+    fn available(folders: &Folders) -> usize {
+        folders.bags[&PathBuf::from("default")].available()
+    }
+    fn order(count: usize) -> Vec<PathBuf> {
+        let mut folders = default_images(count);
+        folders
+            .bags
+            .get_mut(&PathBuf::from("default"))
+            .unwrap()
+            .assign(count)
+            .unwrap()
+    }
+    #[test]
+    fn a_rotation_validates_only_drawn_images_in_a_large_folder() {
+        let (config, mut folders, targets) = setup(
+            &[("default", 20_000), ("other", 20_000)],
+            &["default", "default", "other"],
+        );
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..50 {
+            let mut validated = 0;
+            assign_wallpapers(
+                &config,
+                &mut folders,
+                &targets,
+                |paths| {
+                    validated += paths.len();
+                    Ok(Vec::new())
+                },
+                |_, path| {
+                    assert!(seen.insert(path.to_path_buf()));
+                    Ok(None)
+                },
+            )
+            .unwrap();
+            assert_eq!(validated, 3);
+        }
+    }
+    #[test]
+    fn one_refused_image_is_replaced_and_rejected() {
+        let mut folders = default_images(5);
+        let bad = order(5).remove(1);
+        let (result, calls, validated) = assign_with_refusals(&mut folders, |path| path == bad);
+        result.unwrap();
+        assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [0, 1, 1]);
+        assert_ne!(calls[0].1, calls[2].1);
+        assert_eq!(validated, [2, 1]);
+        assert_eq!(available(&folders), 4);
+    }
+    #[test]
+    fn several_refused_images_do_not_abort_two_monitors() {
+        let mut order = order(8);
+        let good = [order.remove(5), order.remove(2)];
+        let mut folders = default_images(8);
+        let (result, calls, validated) =
+            assign_with_refusals(&mut folders, |path| !good.iter().any(|g| g == path));
+        result.unwrap();
+        let mut shown: Vec<_> = calls
+            .iter()
+            .filter(|(_, path)| good.contains(path))
+            .collect();
+        shown.sort();
+        assert_eq!(shown.iter().map(|c| c.0).collect::<Vec<_>>(), [0, 1]);
+        assert_ne!(shown[0].1, shown[1].1);
+        assert_eq!(calls.len(), 6);
+        assert_eq!(validated, [2, 1, 1, 1, 1]);
+        assert_eq!(available(&folders), 4);
+    }
+    #[test]
+    fn refusing_every_image_is_bounded_and_releases_them_all() {
+        let mut folders = default_images(1000);
+        let (result, calls, _) = assign_with_refusals(&mut folders, |_| true);
+        assert_eq!(calls.len(), 5);
+        assert_eq!(
+            result.unwrap_err(),
+            format!("refused {}", calls[0].1.display())
+        );
+        assert_eq!(available(&folders), 1000);
+    }
+    #[test]
+    fn small_collections_report_the_refusal_and_release_images() {
+        for (count, attempts) in [(2, 1), (3, 2)] {
+            let mut folders = default_images(count);
+            let (result, calls, _) = assign_with_refusals(&mut folders, |_| true);
+            assert!(result.unwrap_err().starts_with("refused"));
+            assert_eq!(calls.len(), attempts);
+            assert_eq!(available(&folders), count);
+            assert!(assign_with_refusals(&mut folders, |_| false).0.is_ok());
+        }
+    }
+    #[test]
+    fn other_failures_release_refused_images_but_keep_corrupt_ones_rejected() {
+        let (config, mut folders, targets) = setup(&[("default", 6)], &["default"; 2]);
+        let mut corrupt = None;
+        let mut calls = 0;
+        let result = assign_wallpapers(
+            &config,
+            &mut folders,
+            &targets,
+            |paths| {
+                if corrupt.is_some() {
+                    return Ok(Vec::new());
+                }
+                corrupt = Some(paths[0].clone());
+                Ok(vec![Unusable {
+                    path: paths[0].clone(),
+                    transient: false,
+                }])
+            },
+            |_, _| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(Some("refused".into()))
+                } else {
+                    Err("monitor detached".into())
+                }
+            },
+        );
+        assert_eq!(result.unwrap_err(), "monitor detached");
+        assert_eq!(available(&folders), 5);
+        let corrupt = corrupt.unwrap();
+        for _ in 0..10 {
+            let (result, calls, _) = assign_with_refusals(&mut folders, |_| false);
+            result.unwrap();
+            assert!(calls.iter().all(|(_, path)| *path != corrupt));
+        }
+        let bag = folders.bags.get_mut(&PathBuf::from("default")).unwrap();
+        let mut files = bag.files.clone();
+        files.get_mut(&corrupt).unwrap().length += 1;
+        bag.reconcile(files);
+        assert_eq!(available(&folders), 6);
+    }
+    #[test]
+    fn transient_read_failures_skip_an_image_without_rejecting_it() {
+        for (transient, expected) in [(true, 3), (false, 2)] {
+            let (config, mut folders, targets) = setup(&[("default", 3)], &["default"; 2]);
+            let mut skipped = false;
+            assign_wallpapers(
+                &config,
+                &mut folders,
+                &targets,
+                |paths| {
+                    if skipped {
+                        assert_eq!(paths.len(), 1);
+                        return Ok(Vec::new());
+                    }
+                    skipped = true;
+                    let path = paths[0].clone();
+                    Ok(vec![Unusable { path, transient }])
+                },
+                |_, _| Ok(None),
+            )
+            .unwrap();
+            assert_eq!(available(&folders), expected);
+        }
+    }
+    #[test]
+    fn a_corrupt_override_falls_back_to_the_default_folder() {
+        let (config, mut folders, targets) = setup(
+            &[("default", 4), ("corrupt", 3), ("other", 1)],
+            &["corrupt", "default", "other"],
+        );
+        let mut shown = Vec::new();
+        let fallbacks = assign_wallpapers(
+            &config,
+            &mut folders,
+            &targets,
+            |paths| {
+                Ok(paths
+                    .iter()
+                    .filter(|path| path.starts_with("corrupt"))
+                    .map(|path| Unusable {
+                        path: path.clone(),
+                        transient: false,
+                    })
+                    .collect())
+            },
+            |_, path| {
+                shown.push(path.to_path_buf());
+                Ok(None)
+            },
+        )
+        .unwrap();
+        assert_eq!(fallbacks, [PathBuf::from("corrupt")]);
+        assert!(shown[0].starts_with("default") && shown[1].starts_with("default"));
+        assert_ne!(shown[0], shown[1]);
+        assert!(shown[2].starts_with("other"));
+    }
+    #[test]
+    fn a_short_cycle_boundary_picks_the_extra_image_at_random() {
+        let mut extras = std::collections::BTreeSet::new();
+        for seed in 0..200 {
+            let mut bag = Collection::new(seed);
+            bag.reconcile(files(5));
+            bag.assign(2).unwrap();
+            bag.assign(2).unwrap();
+            extras.insert(bag.assign(2).unwrap().remove(1));
+        }
+        assert_eq!(extras.len(), 5);
+    }
+    #[test]
+    fn editor_changes_do_not_overwrite_newer_resident_values() {
+        let snapshot = Config {
+            folder: "old".into(),
+            ..Config::default()
+        };
+        let mut resident = Config {
+            folder: "picked".into(),
+            minutes: 15,
+            fullscreen_pause: true,
+            paused: true,
+            ..snapshot.clone()
+        };
+        let edited = Config {
+            fit: Fit::Center,
+            ..snapshot.clone()
+        };
+        let (merged, changed) = resident.merge(&snapshot, edited.clone());
+        assert!(changed.is_empty());
+        resident.fit = Fit::Center;
+        assert_eq!(merged, resident);
+        let edited = Config {
+            folder: "typed".into(),
+            minutes: 30,
+            ..edited
+        };
+        let (merged, changed) = resident.merge(&snapshot, edited);
+        assert_eq!(changed, [PathBuf::from("typed")]);
+        assert_eq!((merged.minutes, merged.paused), (30, true));
+        assert_eq!(merged.folder, PathBuf::from("typed"));
+    }
+    #[test]
+    fn only_newly_set_rules_need_an_available_folder() {
+        let mut snapshot = Config::default();
+        snapshot.monitors.insert("kept".into(), "unplugged".into());
+        snapshot
+            .monitors
+            .insert("removed".into(), "unplugged".into());
+        snapshot.resolutions.insert(SCREEN, "before".into());
+        let mut edited = snapshot.clone();
+        edited.monitors.remove("removed");
+        edited.monitors.insert("added".into(), "new".into());
+        edited.resolutions.insert(SCREEN, "after".into());
+        let (merged, changed) = snapshot.merge(&snapshot, edited.clone());
+        assert_eq!(merged, edited);
+        assert_eq!(changed, [PathBuf::from("new"), PathBuf::from("after")]);
+    }
+    #[test]
+    fn fixed_content_always_fits_the_work_area() {
+        for (width, height, dpi, unscaled) in [
+            (1920, 1080, 96, true),
+            (1920, 1080, 144, true),
+            (1920, 1080, 168, false),
+            (1920, 1080, 192, false),
+            (1080, 1920, 168, false),
+        ] {
+            let taskbar = scaled(48, dpi);
+            let work = Bounds {
+                left: -width,
+                top: 0,
+                right: 0,
+                bottom: height - taskbar,
+            };
+            let frame = (scaled(16, dpi), scaled(39, dpi));
+            let (window, layout) = fit_window((-200, 900), frame, (660, 600), work, dpi);
+            assert!(covers_monitor(work, window), "{window:?} {work:?}");
+            assert_eq!(layout == dpi, unscaled, "{layout} at {dpi}");
+            assert!(window.right - window.left >= scaled(660, layout) + frame.0);
+            assert!(window.bottom - window.top >= scaled(600, layout) + frame.1);
+        }
+    }
     #[test]
     fn duplicate_logical_rules_and_invalid_values_are_rejected() {
         for text in [
@@ -525,55 +890,6 @@ mod tests {
         ] {
             assert!(Config::parse(text).is_err(), "{text}");
         }
-    }
-    #[test]
-    fn failed_global_matching_still_avoids_duplicates_in_other_folders() {
-        let mut folders = Folders::default();
-        for (name, paths) in [
-            ("a", vec!["a/same.jpg"]),
-            ("b", vec!["b/same.jpg"]),
-            ("c", vec!["c/same.jpg", "c/alternative.jpg"]),
-        ] {
-            let mut bag = Collection::new(1);
-            bag.reconcile(
-                paths
-                    .into_iter()
-                    .map(|p| {
-                        (
-                            p.into(),
-                            Stamp {
-                                length: 1,
-                                modified: None,
-                            },
-                        )
-                    })
-                    .collect(),
-            );
-            folders.bags.insert(name.into(), bag);
-        }
-        let identity = |p: &std::path::Path| p.file_name().unwrap().to_string_lossy().to_string();
-        for _ in 0..4 {
-            let plan = folders
-                .plan(&["a".into(), "b".into(), "c".into()], identity)
-                .unwrap();
-            assert_eq!(identity(&plan[2]), "alternative.jpg");
-        }
-    }
-    #[test]
-    fn retries_reserve_already_shown_images_and_do_not_consume_them_twice() {
-        let mut folders = Folders::default();
-        let mut bag = Collection::new(2);
-        bag.reconcile(files(3));
-        folders.bags.insert("shared".into(), bag);
-        let rules = vec!["shared".into(); 2];
-        let first = folders.plan(&rules, |p| p.display().to_string()).unwrap();
-        folders.bags.get_mut(&rules[1]).unwrap().reject(&first[1]);
-        let next = folders
-            .plan_reserved(&rules, &first[..1], |p| p.display().to_string())
-            .unwrap();
-        assert_eq!(next[0], first[0]);
-        assert_ne!(next[0], next[1]);
-        assert_ne!(first[1], next[1]);
     }
     #[test]
     fn old_settings_default_to_fill_and_keep_working() {
@@ -633,51 +949,20 @@ mod tests {
     }
     #[test]
     fn shared_folder_has_independent_shuffle_and_never_repeats_together() {
-        let mut folders = Folders::default();
-        let mut bag = Collection::new(5);
-        bag.reconcile(files(6));
-        folders.bags.insert("shared".into(), bag);
-        let rules = vec![PathBuf::from("shared"); 2];
+        let mut folders = default_images(6);
         let mut cycle = Vec::new();
         for _ in 0..3 {
-            cycle.extend(folders.plan(&rules, |p| p.display().to_string()).unwrap());
+            let (result, calls, _) = assign_with_refusals(&mut folders, |_| false);
+            result.unwrap();
+            cycle.extend(calls.into_iter().map(|(_, path)| path));
         }
         cycle.sort();
         cycle.dedup();
         assert_eq!(cycle.len(), 6);
         for _ in 0..30 {
-            let plan = folders.plan(&rules, |p| p.display().to_string()).unwrap();
-            assert_ne!(plan[0], plan[1]);
-        }
-    }
-    #[test]
-    fn cross_folder_identity_matching_finds_an_alternative_for_earlier_monitor() {
-        let mut folders = Folders::default();
-        for (folder, names) in [
-            ("a", vec!["a/shared.jpg", "a/unique.jpg"]),
-            ("b", vec!["b/shared.jpg"]),
-        ] {
-            let mut bag = Collection::new(42);
-            bag.reconcile(
-                names
-                    .into_iter()
-                    .map(|p| {
-                        (
-                            p.into(),
-                            Stamp {
-                                length: 1,
-                                modified: None,
-                            },
-                        )
-                    })
-                    .collect(),
-            );
-            folders.bags.insert(folder.into(), bag);
-        }
-        let identity = |p: &std::path::Path| p.file_name().unwrap().to_string_lossy().to_string();
-        for _ in 0..10 {
-            let plan = folders.plan(&["a".into(), "b".into()], identity).unwrap();
-            assert_ne!(identity(&plan[0]), identity(&plan[1]));
+            let (result, calls, _) = assign_with_refusals(&mut folders, |_| false);
+            result.unwrap();
+            assert_ne!(calls[0].1, calls[1].1);
         }
     }
     #[test]
@@ -854,7 +1139,7 @@ mod tests {
         let plan = c.assign(3).unwrap();
         let bad = plan[0].clone();
         c.reject(&bad);
-        c.return_unapplied(plan);
+        plan.into_iter().for_each(|path| c.return_unapplied(path));
         let next = c.assign(5).unwrap();
         assert_eq!(next.len(), 5);
         assert!(!next.contains(&bad));

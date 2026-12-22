@@ -10,6 +10,4 @@ Regenerate the committed ICO files with Python 3 (standard library only):
 
 ```sh
 python3 scripts/build-icons.py
-# Optional comparison image, kept outside the repository:
-python3 scripts/build-icons.py /tmp/stillshift-icons.png
 ```

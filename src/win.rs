@@ -10,7 +10,10 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use stillshift::{Bounds, Collection, Config, Fit, Folders, Resolution, covers_monitor, scan};
+use stillshift::{
+    Bounds, Collection, Config, Fit, Folders, Resolution, Unusable, assign_wallpapers,
+    covers_monitor, fit_window, scaled, scan,
+};
 #[path = "settings.rs"]
 mod settings;
 use windows::{
@@ -35,7 +38,6 @@ const CLASS: PCWSTR = w!("Stillshift.EventWindow.v1");
 const TRAY: u32 = WM_APP + 1;
 static TASKBAR_MESSAGE: AtomicU32 = AtomicU32::new(0);
 const NEXT: u32 = WM_APP + 2;
-const FOLDER_CHANGED: u32 = WM_APP + 5;
 const SETTINGS: u32 = WM_APP + 3;
 const SETTINGS_DATA: usize = 0x53535331;
 static SETTINGS_REPLY: Mutex<Option<(usize, Vec<u8>)>> = Mutex::new(None);
@@ -56,6 +58,8 @@ const RECONCILE_EVENT: u32 = 1 << 4;
 const WINDOW_EVENT: u32 = 1 << 5;
 const FULLSCREEN_EVENT: u32 = 1 << 6;
 const TRAY_EVENT: u32 = 1 << 7;
+/// The message wait takes at most 63 handles, including the picker and settings helpers.
+const MAX_WATCHES: usize = 60;
 const ROTATE_TIMER: usize = 1;
 const RECONCILE_TIMER: usize = 2;
 const FULLSCREEN_TIMER: usize = 3;
@@ -96,51 +100,77 @@ fn local_folder(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-fn normalize_config(config: &mut Config) -> Result<(), String> {
+/// Validate a folder the user is setting now; stored folders may be absent for a while.
+fn new_folder(path: &Path) -> Result<(), String> {
+    local_folder(path).map_err(|e| format!("{e}: {}", path.display()))?;
+    if !path.is_dir() {
+        return Err(format!(
+            "This folder does not exist or is unavailable: {}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+/// Merge spellings of one folder. A stored folder that is no longer acceptable stays
+/// unchanged; scan_local refuses it, so its monitors use the default.
+fn normalize_config(config: &mut Config) {
     let mut aliases = std::collections::BTreeMap::<String, PathBuf>::new();
     for path in std::iter::once(&mut config.folder)
         .chain(config.monitors.values_mut())
         .chain(config.resolutions.values_mut())
     {
-        if path.as_os_str().is_empty() {
+        if local_folder(path).is_err() {
             continue;
         }
-        local_folder(path)?;
         if let Ok(canonical) = std::fs::canonicalize(&*path) {
             let canonical = canonical.to_string_lossy();
             let canonical = PathBuf::from(canonical.strip_prefix(r"\\?\").unwrap_or(&canonical));
             *path = aliases
-                .entry(file_identity(&canonical))
+                .entry(folder_identity(&canonical))
                 .or_insert(canonical)
                 .clone();
         }
     }
-    Ok(())
 }
 fn scan_local(
     folder: &Path,
 ) -> Result<std::collections::BTreeMap<PathBuf, stillshift::Stamp>, String> {
     local_folder(folder)?;
-    let mut files = scan(folder).map_err(err)?;
-    let mut seen = std::collections::BTreeSet::new();
-    use std::os::windows::fs::MetadataExt;
-    files.retain(|path, _| {
-        std::fs::symlink_metadata(path)
-            .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
-            && seen.insert(file_identity(path))
-    });
-    Ok(files)
+    scan(folder).map_err(err)
 }
-fn parse_settings_request(bytes: &[u8], token: u64) -> Result<(Config, bool), String> {
+struct SettingsRequest {
+    /// The settings the editor started from, to tell its changes from newer ones.
+    snapshot: Config,
+    edited: Config,
+    /// Only present when the user changed the startup checkbox.
+    startup: Option<bool>,
+}
+fn encode_settings_request(token: u64, request: &SettingsRequest) -> Result<Vec<u8>, String> {
+    let mut bytes = token.to_le_bytes().to_vec();
+    bytes.push(request.startup.map_or(2, u8::from));
+    bytes.extend(request.snapshot.encode()?.bytes());
+    bytes.push(0);
+    bytes.extend(request.edited.encode()?.bytes());
+    if bytes.len() > MAX_PICKER_REPLY {
+        return Err("Too many folder rules".into());
+    }
+    Ok(bytes)
+}
+fn parse_settings_request(bytes: &[u8], token: u64) -> Result<SettingsRequest, String> {
     if bytes.len() < 10
         || bytes.len() > MAX_PICKER_REPLY
         || bytes[..8] != token.to_le_bytes()
-        || bytes[8] > 1
+        || bytes[8] > 2
     {
         return Err("Invalid settings request".into());
     }
     let text = std::str::from_utf8(&bytes[9..]).map_err(err)?;
-    Ok((Config::parse(text)?, bytes[8] == 1))
+    let (snapshot, edited) = text.split_once('\0').ok_or("Invalid settings request")?;
+    Ok(SettingsRequest {
+        snapshot: Config::parse(snapshot)?,
+        edited: Config::parse(edited)?,
+        startup: (bytes[8] < 2).then_some(bytes[8] == 1),
+    })
 }
 fn settings_path() -> Result<PathBuf, String> {
     Ok(
@@ -215,17 +245,6 @@ impl Drop for Change {
         }
     }
 }
-struct HandleWait(HANDLE);
-impl Drop for HandleWait {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = UnregisterWaitEx(self.0, Some(INVALID_HANDLE_VALUE));
-        }
-    }
-}
-unsafe extern "system" fn folder_changed(context: *mut std::ffi::c_void, _: bool) {
-    let _ = PostMessageW(Some(HWND(context)), FOLDER_CHANGED, WPARAM(0), LPARAM(0));
-}
 struct Watch {
     handles: Vec<Change>,
 }
@@ -291,15 +310,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
             }
             LRESULT(0)
         }
-        FOLDER_CHANGED => {
-            SetTimer(Some(hwnd), RECONCILE_TIMER, 500, None);
-            LRESULT(0)
-        }
         SETTINGS => {
             record(SETTINGS_EVENT);
             LRESULT(0)
         }
-        WM_SETTINGCHANGE | WM_DPICHANGED => {
+        // Wallpaper calls broadcast this message too; only a theme change names this area.
+        WM_SETTINGCHANGE => {
+            if lp.0 != 0
+                && PCWSTR(lp.0 as *const u16).as_wide() == w!("ImmersiveColorSet").as_wide()
+            {
+                record(THEME_EVENT);
+            }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
             record(THEME_EVENT);
             LRESULT(0)
         }
@@ -1037,11 +1061,6 @@ unsafe fn inspect_desktop() -> Result<String, String> {
     }
     Ok(output)
 }
-struct Unusable {
-    path: PathBuf,
-    /// A Win32 failure such as a sharing violation, not a verdict on the image data.
-    transient: bool,
-}
 unsafe fn unusable(paths: &[PathBuf]) -> Result<Vec<Unusable>, String> {
     let _com = Com::new()?;
     let factory: IWICImagingFactory =
@@ -1057,72 +1076,9 @@ unsafe fn unusable(paths: &[PathBuf]) -> Result<Vec<Unusable>, String> {
         })
         .collect())
 }
-/// Assign one image per monitor, replacing unusable and refused images in place.
-/// `set` returns the Windows error when it refuses an image, or fails the rotation.
-/// Refused images stay rejected only if the rotation succeeds.
-#[cfg(test)]
-fn assign_wallpapers(
-    collection: &mut Collection,
-    count: usize,
-    mut unusable: impl FnMut(&[PathBuf]) -> Result<Vec<Unusable>, String>,
-    mut set: impl FnMut(usize, &Path) -> Result<Option<String>, String>,
-) -> Result<(), String> {
-    let mut plan = collection.assign(count)?;
-    let mut unchecked: Vec<usize> = (0..count).collect();
-    let mut applied = 0;
-    let mut transient = Vec::new();
-    let mut refused = Vec::new();
-    let mut refusal = None;
-    let result = loop {
-        if !unchecked.is_empty() {
-            let candidates: Vec<_> = unchecked.iter().map(|&i| plan[i].clone()).collect();
-            let bad = match unusable(&candidates) {
-                Ok(bad) => bad,
-                Err(e) => break Err(e),
-            };
-            unchecked.retain(|&i| bad.iter().any(|image| image.path == plan[i]));
-            for image in bad {
-                collection.reject(&image.path);
-                if image.transient {
-                    transient.push(image.path);
-                }
-            }
-        } else if applied == count {
-            break Ok(());
-        } else {
-            match set(applied, &plan[applied]) {
-                Ok(None) => applied += 1,
-                Ok(Some(e)) => {
-                    collection.reject(&plan[applied]);
-                    refused.push(plan[applied].clone());
-                    let first = refusal.get_or_insert(e);
-                    if refused.len() == count + 3 {
-                        break Err(first.clone());
-                    }
-                    unchecked.push(applied);
-                }
-                Err(e) => break Err(e),
-            }
-        }
-        if let Err(e) = unchecked
-            .iter()
-            .try_for_each(|&i| collection.draw(&plan).map(|path| plan[i] = path))
-        {
-            break Err(refusal.unwrap_or(e));
-        }
-    };
-    if result.is_err() {
-        collection.return_unapplied(plan.split_off(applied));
-        transient.append(&mut refused);
-    }
-    for path in &transient {
-        collection.release(path);
-    }
-    result
-}
-fn file_identity(path: &Path) -> String {
-    // FILE_READ_ATTRIBUTES + backup semantics also identifies directories. Sharing
-    // all access avoids interfering with image writers or folder changes.
+fn folder_identity(path: &Path) -> String {
+    // Backup semantics opens directories. Sharing all access avoids interfering with
+    // folder changes.
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide(path).as_ptr()),
@@ -1243,56 +1199,17 @@ unsafe fn friendly_monitor(id: &str) -> String {
     }
     "Monitor".into()
 }
-type RejectedImages = Vec<(PathBuf, PathBuf, bool)>;
-struct RulePlan {
-    folders: Vec<PathBuf>,
-    images: Vec<PathBuf>,
-    fallbacks: usize,
-}
-unsafe fn plan_rule_images(
-    config: &Config,
-    folders: &mut Folders,
-    targets: &[(String, Resolution)],
-    shown: &[PathBuf],
-    rejected: &mut RejectedImages,
-) -> Result<RulePlan, String> {
-    loop {
-        let resolved: Vec<_> = targets
-            .iter()
-            .map(|(id, resolution)| folders.resolve(config, id, *resolution))
-            .collect();
-        let fallbacks = resolved.iter().filter(|(_, fallback)| *fallback).count();
-        let rules: Vec<_> = resolved.into_iter().map(|(path, _)| path).collect();
-        let mut plan = folders.plan_reserved(&rules, shown, file_identity)?;
-        let bad = match unusable(&plan[shown.len()..]) {
-            Ok(bad) => bad,
-            Err(e) => {
-                folders.return_plan(&rules[shown.len()..], plan.split_off(shown.len()));
-                return Err(e);
-            }
-        };
-        if bad.is_empty() {
-            return Ok(RulePlan {
-                folders: rules,
-                images: plan,
-                fallbacks,
-            });
-        }
-        for image in bad {
-            for (folder, bag) in &mut folders.bags {
-                if bag.files_contains(&image.path) {
-                    bag.reject(&image.path);
-                    rejected.push((folder.clone(), image.path.clone(), !image.transient));
-                }
-            }
-        }
-        folders.return_plan(&rules[shown.len()..], plan.split_off(shown.len()));
-        // Empty/corrupt overrides now resolve to default on the next pass.
+fn position(fit: Fit) -> DESKTOP_WALLPAPER_POSITION {
+    match fit {
+        Fit::Fill => DWPOS_FILL,
+        Fit::Fit => DWPOS_FIT,
+        Fit::Stretch => DWPOS_STRETCH,
+        Fit::Center => DWPOS_CENTER,
     }
 }
-unsafe fn apply_rules(config: &Config, folders: &mut Folders) -> Result<(String, usize), String> {
+/// Return benchmark details and the override folders that fell back to the default.
+unsafe fn apply(config: &Config, folders: &mut Folders) -> Result<(String, Vec<PathBuf>), String> {
     let cpu_start = process_cpu_ticks()?;
-    let started = Instant::now();
     let _com = Com::new()?;
     let wall = desktop()?;
     let monitors = monitors(&wall)?;
@@ -1303,95 +1220,62 @@ unsafe fn apply_rules(config: &Config, folders: &mut Folders) -> Result<(String,
         .iter()
         .map(|(id, rect)| (id.path().to_string_lossy().to_string(), resolution(*rect)))
         .collect();
-    let mut rejected = Vec::new();
-    let result = (|| {
-        let mut applied = 0;
-        let mut shown: Vec<PathBuf> = Vec::new();
-        let mut times = Vec::new();
-        let mut refusals = 0;
-        let mut fallback = 0;
-        loop {
-            let RulePlan {
-                folders: rules,
-                images: mut plan,
-                fallbacks,
-            } = plan_rule_images(config, folders, &targets, &shown, &mut rejected)?;
-            fallback = fallback.max(fallbacks);
-            if let Err(e) = wall.SetPosition(match config.fit {
-                Fit::Fill => DWPOS_FILL,
-                Fit::Fit => DWPOS_FIT,
-                Fit::Stretch => DWPOS_STRETCH,
-                Fit::Center => DWPOS_CENTER,
-            }) {
-                folders.return_plan(&rules[applied..], plan.split_off(applied));
-                return Err(err(e));
+    let mut start = None;
+    let mut times = Vec::new();
+    let fallbacks = assign_wallpapers(
+        config,
+        folders,
+        &targets,
+        |paths| unusable(paths),
+        |index, path| {
+            if start.is_none() {
+                wall.SetPosition(position(config.fit)).map_err(err)?;
             }
-            let mut retry = false;
-            while applied < monitors.len() {
-                let id = monitors[applied].0.id();
-                if let Err(e) = wall.SetWallpaper(id, PCWSTR(wide(&plan[applied]).as_ptr())) {
-                    if attached_rect(&wall, id).is_none() {
-                        folders.return_plan(&rules[applied..], plan.split_off(applied));
-                        return Err(err(e));
-                    }
-                    let folder = &rules[applied];
-                    folders.bags.get_mut(folder).unwrap().reject(&plan[applied]);
-                    rejected.push((folder.clone(), plan[applied].clone(), true));
-                    folders.return_plan(&rules[applied..], plan.split_off(applied));
-                    refusals += 1;
-                    if refusals >= monitors.len() + 3 {
-                        return Err("Windows refused too many images; Next retries".into());
-                    }
-                    retry = true;
-                    break;
-                }
-                shown.push(plan[applied].clone());
-                times.push(started.elapsed().as_micros().to_string());
-                applied += 1;
+            let start = start.get_or_insert_with(Instant::now);
+            let id = monitors[index].0.id();
+            if let Err(e) = wall.SetWallpaper(id, PCWSTR(wide(path).as_ptr())) {
+                // Blame the image only while its monitor is still attached.
+                return if attached_rect(&wall, id).is_some() {
+                    Ok(Some(err(e)))
+                } else {
+                    Err(err(e))
+                };
             }
-            if !retry {
-                break;
-            }
-        }
-        let mut memory = PROCESS_MEMORY_COUNTERS_EX {
-            cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-            ..Default::default()
-        };
-        K32GetProcessMemoryInfo(
-            GetCurrentProcess(),
-            (&mut memory as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
-            size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-        )
-        .ok()
-        .map_err(err)?;
-        Ok((
-            format!(
-                "applied:{};call_completion_us={};operation_cpu_us={};process_peak_commit={};process_peak_ws={}",
-                monitors.len(),
-                times.join(","),
-                (process_cpu_ticks()? - cpu_start) / 10,
-                memory.PeakPagefileUsage,
-                memory.PeakWorkingSetSize
-            ),
-            fallback,
-        ))
-    })();
-    for (folder, path, permanent) in rejected {
-        if result.is_err() || !permanent {
-            if let Some(bag) = folders.bags.get_mut(&folder) {
-                bag.release(&path);
-            }
-        }
-    }
-    result
+            times.push(start.elapsed().as_micros().to_string());
+            Ok(None)
+        },
+    )?;
+    let mut memory = PROCESS_MEMORY_COUNTERS_EX {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    K32GetProcessMemoryInfo(
+        GetCurrentProcess(),
+        (&mut memory as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+        size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+    )
+    .ok()
+    .map_err(err)?;
+    Ok((
+        format!(
+            "applied:{};call_completion_us={};operation_cpu_us={};process_peak_commit={};process_peak_ws={}",
+            monitors.len(),
+            times.join(","),
+            (process_cpu_ticks()? - cpu_start) / 10,
+            memory.PeakPagefileUsage,
+            memory.PeakWorkingSetSize
+        ),
+        fallbacks,
+    ))
 }
 
 struct App {
     config: Config,
     folders: Folders,
-    fallback_count: usize,
+    /// Override folders replaced by the default in the last rotation, one entry per
+    /// monitor, with the usable images each still had.
+    fallbacks: Vec<(PathBuf, usize)>,
     settings: Option<Picker>,
-    folder_waits: Vec<HandleWait>,
     watch: Watch,
     hwnd: HWND,
     hooks: Hooks,
@@ -1408,9 +1292,8 @@ impl App {
         Self {
             config,
             folders: Folders::default(),
-            fallback_count: 0,
+            fallbacks: Vec::new(),
             settings: None,
-            folder_waits: Vec::new(),
             watch: Watch {
                 handles: Vec::new(),
             },
@@ -1425,21 +1308,29 @@ impl App {
             picker: None,
         }
     }
+    fn usable(&self, folder: &PathBuf) -> Option<usize> {
+        self.folders.bags.get(folder).map(Collection::available)
+    }
     fn status(&self) -> String {
         let images: usize = self.folders.bags.values().map(Collection::available).sum();
+        // A removed or recovered override no longer counts, even before the next rotation.
+        let fallbacks = self
+            .fallbacks
+            .iter()
+            .filter(|(folder, left)| self.usable(folder).is_some_and(|now| now <= *left))
+            .count();
         if self.folder_unavailable || self.config.folder.as_os_str().is_empty() {
             "Stillshift — folder unavailable; choose a local folder".into()
         } else if let Some(error) = &self.error {
             format!("Stillshift — {error}")
-        } else if self.fallback_count > 0 {
-            format!(
-                "Stillshift — {} monitor(s) using default; override unavailable or empty",
-                self.fallback_count
-            )
         } else if self.config.paused {
             "Stillshift — paused".into()
         } else if self.pending {
             "Stillshift — waiting for fullscreen application".into()
+        } else if fallbacks > 0 {
+            format!(
+                "Stillshift — {fallbacks} monitor(s) using default; override unavailable or empty"
+            )
         } else if let Some(ms) = self.last_change_ms {
             format!("Stillshift — {images} images; last change {ms} ms")
         } else {
@@ -1457,7 +1348,10 @@ impl App {
         unsafe {
             let _ = SetWindowTextW(self.hwnd, PCWSTR(title.as_ptr()));
         }
-        if tray(self.hwnd, NIM_MODIFY, &status, "").is_err() {
+        self.update_tray();
+    }
+    fn update_tray(&self) {
+        if tray(self.hwnd, NIM_MODIFY, &self.status(), "").is_err() {
             self.add_icon();
         }
     }
@@ -1488,14 +1382,12 @@ impl App {
         self.rotate(true)
     }
     fn refresh(&mut self) {
-        if let Err(e) = normalize_config(&mut self.config) {
-            self.error = Some(e);
-        }
+        normalize_config(&mut self.config);
         let mut folders: Vec<_> = self.config.folders().cloned().collect();
         folders.sort();
         folders.dedup();
+        folders.sort_by_key(|folder| *folder != self.config.folder);
         self.folders.bags.retain(|path, _| folders.contains(path));
-        self.folder_waits.clear();
         self.watch.handles.clear();
         self.folder_unavailable = false;
         for folder in folders {
@@ -1503,35 +1395,16 @@ impl App {
             if folder == self.config.folder {
                 self.folder_unavailable = files.is_err();
             }
+            // Watching must not reach a network or reparse target that scanning refuses.
+            if local_folder(&folder).is_ok() && self.watch.handles.len() < MAX_WATCHES {
+                self.watch.handles.extend(Watch::new(&folder).handles);
+                self.watch.handles.truncate(MAX_WATCHES);
+            }
             self.folders
                 .bags
-                .entry(folder.clone())
+                .entry(folder)
                 .or_insert_with(|| Collection::new(seed()))
                 .reconcile(files.unwrap_or_default());
-            self.watch.handles.extend(Watch::new(&folder).handles);
-        }
-        // MsgWaitForMultipleObjectsEx accepts at most 63 handles including helpers.
-        // A larger set uses registered thread-pool waits, delivered as window messages.
-        self.rebuild_waits();
-    }
-    fn rebuild_waits(&mut self) {
-        self.folder_waits.clear();
-        for change in self.watch.handles.iter().skip(60) {
-            let mut wait = HANDLE::default();
-            if unsafe {
-                RegisterWaitForSingleObject(
-                    &mut wait,
-                    change.0,
-                    Some(folder_changed),
-                    Some(self.hwnd.0),
-                    INFINITE,
-                    WT_EXECUTEONLYONCE,
-                )
-            }
-            .is_ok()
-            {
-                self.folder_waits.push(HandleWait(wait));
-            }
         }
     }
     fn timer(&self) -> Result<(), String> {
@@ -1581,15 +1454,21 @@ impl App {
         self.hooks = Hooks::default();
         let started = Instant::now();
         self.refresh();
-        let (diagnostic, fallback) = unsafe { apply_rules(&self.config, &mut self.folders) }?;
-        self.fallback_count = fallback;
+        let (diagnostic, fallbacks) = unsafe { apply(&self.config, &mut self.folders) }?;
+        self.fallbacks = fallbacks
+            .into_iter()
+            .map(|folder| {
+                let left = self.usable(&folder).unwrap_or(0);
+                (folder, left)
+            })
+            .collect();
         self.last_change_ms = Some(started.elapsed().as_millis());
         Ok(diagnostic)
     }
     fn configure(&mut self, change: impl FnOnce(&mut Config)) -> Result<(), String> {
         let mut config = self.config.clone();
         change(&mut config);
-        normalize_config(&mut config)?;
+        normalize_config(&mut config);
         save(&config)?;
         self.config = config;
         Ok(())
@@ -1604,7 +1483,7 @@ impl App {
             self.apply_settings();
         }
         if events & THEME_EVENT != 0 {
-            self.show("");
+            self.update_tray();
         }
         if events & TASKBAR_EVENT != 0 {
             self.add_icon();
@@ -1702,6 +1581,9 @@ impl App {
                 let mut pid = 0;
                 GetWindowThreadProcessId(window, Some(&mut pid));
                 if pid == child.child.id() {
+                    if IsIconic(window).as_bool() {
+                        let _ = ShowWindowAsync(window, SW_RESTORE);
+                    }
                     let _ = SetForegroundWindow(window);
                 }
             }
@@ -1738,15 +1620,23 @@ impl App {
         if pid != child.child.id() || bytes[..8] != child.token.to_le_bytes() {
             return;
         }
+        let mut saved = false;
         let result = (|| {
-            let (mut config, enabled) = parse_settings_request(&bytes, token)?;
-            normalize_config(&mut config)?;
+            let request = parse_settings_request(&bytes, token)?;
+            let (mut config, changed) = self.config.merge(&request.snapshot, request.edited);
+            changed.iter().try_for_each(|path| new_folder(path))?;
+            normalize_config(&mut config);
             let old_startup = startup_enabled();
-            startup(enabled)?;
+            if let Some(enabled) = request.startup {
+                startup(enabled)?;
+            }
             if let Err(e) = save(&config) {
-                let _ = startup(old_startup);
+                if request.startup.is_some() {
+                    let _ = startup(old_startup);
+                }
                 return Err(e);
             }
+            saved = true;
             self.config = config;
             if !self.config.fullscreen_pause || self.config.paused {
                 self.hooks = Hooks::default();
@@ -1756,12 +1646,7 @@ impl App {
             let fit = (|| unsafe {
                 let _com = Com::new()?;
                 desktop()?
-                    .SetPosition(match self.config.fit {
-                        Fit::Fill => DWPOS_FILL,
-                        Fit::Fit => DWPOS_FIT,
-                        Fit::Stretch => DWPOS_STRETCH,
-                        Fit::Center => DWPOS_CENTER,
-                    })
+                    .SetPosition(position(self.config.fit))
                     .map_err(err)
             })();
             if let Err(e) = fit {
@@ -1774,7 +1659,8 @@ impl App {
         })();
         unsafe {
             // Same-process temporary sender: the dialog copies this text before returning.
-            let text = wide(result.as_ref().err().map(String::as_str).unwrap_or(""));
+            let mut text = wide(result.as_ref().err().map(String::as_str).unwrap_or(""));
+            text.insert(0, u16::from(saved));
             let packet = COPYDATASTRUCT {
                 dwData: SETTINGS_DATA,
                 cbData: (text.len() * 2) as u32,
@@ -1808,10 +1694,7 @@ impl App {
             .take()
             .ok_or("Folder picker exited without a response")?;
         if let Some(folder) = decode_picker_reply(&data, picker.token)?? {
-            local_folder(&folder)?;
-            if !folder.is_dir() {
-                return Err("Selected folder is unavailable".into());
-            }
+            new_folder(&folder)?;
             self.configure(|config| config.folder = folder)?;
             self.refresh();
             self.rotate(false)?;
@@ -1959,9 +1842,9 @@ pub fn run() -> Result<(), String> {
         config.minutes = n;
     }
     if dry_run {
-        normalize_config(&mut config)?;
+        normalize_config(&mut config);
         let mut folders = Folders::default();
-        let mut rejected = Vec::new();
+        let mut rejected = String::new();
         let unique: std::collections::BTreeSet<_> = config.folders().cloned().collect();
         for folder in unique {
             let mut bag = Collection::new(seed());
@@ -1970,7 +1853,7 @@ pub fn run() -> Result<(), String> {
             bag.reconcile(files);
             for image in unsafe { unusable(&paths) }? {
                 bag.reject(&image.path);
-                rejected.push((folder.clone(), image.path, !image.transient));
+                rejected.push_str(&format!("rejected={}\n", image.path.display()));
             }
             folders.bags.insert(folder, bag);
         }
@@ -1981,23 +1864,25 @@ pub fn run() -> Result<(), String> {
                 .map(|(id, rect)| (id.path().to_string_lossy().to_string(), resolution(rect)))
                 .collect::<Vec<_>>()
         };
-        let plan =
-            unsafe { plan_rule_images(&config, &mut folders, &targets, &[], &mut rejected) }?;
+        let mut plan = Vec::new();
+        // Every image was decoded above.
+        let fallbacks = assign_wallpapers(
+            &config,
+            &mut folders,
+            &targets,
+            |_| Ok(Vec::new()),
+            |_, path| {
+                plan.push(path.display().to_string());
+                Ok(None)
+            },
+        )?;
         let images: usize = folders.bags.values().map(Collection::total).sum();
         let valid: usize = folders.bags.values().map(Collection::available).sum();
         let text = format!(
-            "Dry run: no desktop, settings or startup changes\nimages={images}\nmonitors={}\nvalid={valid}\nfallbacks={}\n{}plan={}\n",
+            "Dry run: no desktop, settings or startup changes\nimages={images}\nmonitors={}\nvalid={valid}\nfallbacks={}\n{rejected}plan={}\n",
             targets.len(),
-            plan.fallbacks,
-            rejected
-                .iter()
-                .map(|(_, path, _)| format!("rejected={}\n", path.display()))
-                .collect::<String>(),
-            plan.images
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join("\n")
+            fallbacks.len(),
+            plan.join("\n")
         );
         if let Some(path) = report {
             std::fs::write(path, text).map_err(err)?;
@@ -2024,16 +1909,13 @@ pub fn run() -> Result<(), String> {
         }
         return Err("Stillshift is already running. Use Settings from its tray menu.".into());
     }
-    if !config.folder.as_os_str().is_empty() {
-        local_folder(&config.folder)?;
-    }
     if !args.is_empty() {
         save(&config)?;
     }
     if let Some(enabled) = startup_option {
         startup(enabled)?;
     }
-    normalize_config(&mut config)?;
+    normalize_config(&mut config);
     unsafe { run_loop(config) }
 }
 
@@ -2110,7 +1992,7 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
             }
             continue;
         }
-        let mut handles: Vec<HANDLE> = app.watch.handles.iter().take(60).map(|h| h.0).collect();
+        let mut handles: Vec<HANDLE> = app.watch.handles.iter().map(|h| h.0).collect();
         let folder_handles = handles.len();
         if let Some(picker) = &app.picker {
             handles.push(picker.handle());
@@ -2127,7 +2009,6 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
         if index < folder_handles {
             // Rebuild watches after debounce; rearm now to avoid a busy wait.
             if FindNextChangeNotification(app.watch.handles[index].0).is_err() {
-                app.folder_waits.clear();
                 app.watch.handles.clear();
             }
             SetTimer(
@@ -2189,61 +2070,97 @@ mod tests {
             bag.reconcile(scan_local(path).unwrap());
             folders.bags.insert(path.clone(), bag);
         }
-        let mut rejected = Vec::new();
-        let plan = unsafe {
-            plan_rule_images(
-                &config,
-                &mut folders,
-                &[(
-                    "fixture-monitor".into(),
-                    Resolution {
-                        width: 3840,
-                        height: 2160,
-                    },
-                )],
-                &[],
-                &mut rejected,
-            )
-        }
+        let mut plan = Vec::new();
+        let fallbacks = assign_wallpapers(
+            &config,
+            &mut folders,
+            &[(
+                "fixture-monitor".into(),
+                Resolution {
+                    width: 3840,
+                    height: 2160,
+                },
+            )],
+            |paths| unsafe { unusable(paths) },
+            |_, path| {
+                plan.push(path.to_path_buf());
+                Ok(None)
+            },
+        )
         .unwrap();
-        assert_eq!(plan.fallbacks, 1);
-        assert_eq!(plan.folders, vec![default.clone()]);
-        assert_eq!(plan.images, vec![default.join("good.bmp")]);
+        assert_eq!(fallbacks, std::slice::from_ref(&invalid));
+        assert_eq!(plan, [default.join("good.bmp")]);
         assert_eq!(folders.bags[&invalid].available(), 0);
-        assert_eq!(rejected.len(), 1);
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn settings_requests_validate_token_boolean_and_compatible_config() {
-        let config = Config {
+    fn settings_requests_validate_token_startup_and_compatible_config() {
+        let snapshot = Config {
             folder: "C:\\Wallpapers".into(),
-            fit: Fit::Center,
             ..Config::default()
         };
+        let edited = Config {
+            fit: Fit::Center,
+            ..snapshot.clone()
+        };
         let token = 345u64;
-        let mut bytes = token.to_le_bytes().to_vec();
-        bytes.push(1);
-        bytes.extend(config.encode().unwrap().bytes());
-        assert_eq!(
-            parse_settings_request(&bytes, token).unwrap(),
-            (config, true)
-        );
-        assert!(parse_settings_request(&bytes, token + 1).is_err());
-        bytes[8] = 2;
-        assert!(parse_settings_request(&bytes, token).is_err());
+        for startup in [None, Some(false), Some(true)] {
+            let request = SettingsRequest {
+                snapshot: snapshot.clone(),
+                edited: edited.clone(),
+                startup,
+            };
+            let mut bytes = encode_settings_request(token, &request).unwrap();
+            let parsed = parse_settings_request(&bytes, token).unwrap();
+            assert_eq!(parsed.snapshot, snapshot);
+            assert_eq!(parsed.edited, edited);
+            assert_eq!(parsed.startup, startup);
+            assert!(parse_settings_request(&bytes, token + 1).is_err());
+            bytes[8] = 3;
+            assert!(parse_settings_request(&bytes, token).is_err());
+        }
         assert!(parse_settings_request(&[], token).is_err());
     }
     #[test]
-    fn hard_links_share_identity_and_folder_spelling_shares_one_bag() {
+    fn unacceptable_stored_folders_are_kept_and_do_not_block_the_others() {
+        let root = std::env::temp_dir().join(format!("stillshift-stored-{}", seed()));
+        std::fs::create_dir_all(root.join("Pictures")).unwrap();
+        let mut config = Config {
+            folder: root.join("PICTURES"),
+            ..Config::default()
+        };
+        let network = PathBuf::from(r"\\server\share");
+        config.monitors.insert("a".into(), network.clone());
+        config.monitors.insert("b".into(), root.join("missing"));
+        config.monitors.insert("c".into(), root.join("pictures"));
+        normalize_config(&mut config);
+        assert_eq!(config.monitors["a"], network);
+        assert_eq!(config.monitors["b"], root.join("missing"));
+        assert_eq!(config.monitors["c"], config.folder);
+        assert!(new_folder(&config.folder).is_ok());
+        for path in [&network, &root.join("missing")] {
+            let message = new_folder(path).unwrap_err();
+            assert!(message.contains(&path.display().to_string()), "{message}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn only_theme_setting_changes_are_recorded() {
+        let recorded = |area: PCWSTR| unsafe {
+            EVENTS.fetch_and(!THEME_EVENT, Ordering::Relaxed);
+            let area = LPARAM(area.0 as isize);
+            wndproc(HWND::default(), WM_SETTINGCHANGE, WPARAM(20), area);
+            EVENTS.fetch_and(!THEME_EVENT, Ordering::Relaxed) & THEME_EVENT != 0
+        };
+        assert!(recorded(w!("ImmersiveColorSet")));
+        assert!(!recorded(w!("Environment")));
+        assert!(!recorded(PCWSTR::null()));
+    }
+    #[test]
+    fn folder_spellings_share_one_bag() {
         let root = std::env::temp_dir().join(format!("stillshift-identity-{}", seed()));
         let folder = root.join("Pictures");
         std::fs::create_dir_all(&folder).unwrap();
-        let first = folder.join("first.jpg");
-        let second = folder.join("second.jpg");
-        std::fs::write(&first, b"fixture").unwrap();
-        std::fs::hard_link(&first, &second).unwrap();
-        assert_eq!(file_identity(&first), file_identity(&second));
-        assert_eq!(scan_local(&folder).unwrap().len(), 1);
         let mut config = Config {
             folder: folder.clone(),
             ..Config::default()
@@ -2255,7 +2172,7 @@ mod tests {
             },
             root.join("PICTURES"),
         );
-        normalize_config(&mut config).unwrap();
+        normalize_config(&mut config);
         assert_eq!(
             config.folder,
             config.resolutions[&Resolution {
@@ -2338,7 +2255,7 @@ mod tests {
             );
             assert_eq!(
                 finish(&mut app, Some(Ok(Some(network.clone())))),
-                local_folder(&network).err()
+                new_folder(&network).err()
             );
             assert!(finish(&mut app, None).is_some());
             assert_eq!(finish(&mut app, Some(Ok(None))), None);
@@ -2447,137 +2364,36 @@ mod tests {
         app.refresh();
         assert!(app.status().contains("folder unavailable"));
     }
-    fn collection(images: usize) -> Collection {
-        let mut collection = Collection::new(3);
-        collection.reconcile(
-            (0..images)
-                .map(|i| {
-                    let stamp = stillshift::Stamp {
-                        length: 1,
-                        modified: None,
-                    };
-                    (format!("{i}.jpg").into(), stamp)
-                })
-                .collect(),
-        );
-        collection
-    }
-    type SetCalls = Vec<(usize, PathBuf)>;
-    /// Refuse the named images; return the result, set calls and validated batches.
-    fn assign_with_refusals(
-        images: &mut Collection,
-        refuse: impl Fn(&Path) -> bool,
-    ) -> (Result<(), String>, SetCalls, Vec<usize>) {
-        let mut calls = Vec::new();
-        let mut validated = Vec::new();
-        let result = assign_wallpapers(
-            images,
-            2,
-            |paths| {
-                validated.push(paths.len());
-                Ok(Vec::new())
-            },
-            |monitor, path| {
-                calls.push((monitor, path.to_path_buf()));
-                Ok(refuse(path).then(|| format!("refused {}", path.display())))
-            },
-        );
-        (result, calls, validated)
-    }
     #[test]
-    fn one_refused_image_is_replaced_and_rejected() {
-        let mut images = collection(5);
-        let bad = collection(5).assign(2).unwrap().remove(1);
-        let (result, calls, validated) = assign_with_refusals(&mut images, |path| path == bad);
-        result.unwrap();
-        assert_eq!(calls.iter().map(|c| c.0).collect::<Vec<_>>(), [0, 1, 1]);
-        assert_ne!(calls[0].1, calls[2].1);
-        assert_eq!(validated, [2, 1]);
-        assert_eq!(images.available(), 4);
-    }
-    #[test]
-    fn several_refused_images_do_not_abort_two_monitors() {
-        let mut order = collection(8).assign(8).unwrap();
-        let good = [order.remove(5), order.remove(2)];
-        let mut images = collection(8);
-        let (result, calls, validated) =
-            assign_with_refusals(&mut images, |path| !good.iter().any(|g| g == path));
-        result.unwrap();
-        let mut shown: Vec<_> = calls
-            .iter()
-            .filter(|(_, path)| good.contains(path))
-            .collect();
-        shown.sort();
-        assert_eq!(shown.iter().map(|c| c.0).collect::<Vec<_>>(), [0, 1]);
-        assert_ne!(shown[0].1, shown[1].1);
-        assert_eq!(calls.len(), 6);
-        assert_eq!(validated, [2, 1, 1, 1, 1]);
-        assert_eq!(images.available(), 4);
-    }
-    #[test]
-    fn refusing_every_image_is_bounded_and_releases_them_all() {
-        let mut images = collection(1000);
-        let (result, calls, _) = assign_with_refusals(&mut images, |_| true);
-        assert_eq!(calls.len(), 5);
-        assert_eq!(
-            result.unwrap_err(),
-            format!("refused {}", calls[0].1.display())
-        );
-        assert_eq!(images.available(), 1000);
-    }
-    #[test]
-    fn small_collections_report_the_refusal_and_release_images() {
-        for (count, attempts) in [(2, 1), (3, 2)] {
-            let mut images = collection(count);
-            let (result, calls, _) = assign_with_refusals(&mut images, |_| true);
-            assert!(result.unwrap_err().starts_with("refused"));
-            assert_eq!(calls.len(), attempts);
-            assert_eq!(images.available(), count);
-            assert!(assign_with_refusals(&mut images, |_| false).0.is_ok());
-        }
-    }
-    #[test]
-    fn other_failures_release_refused_images() {
-        let mut images = collection(5);
-        let mut calls = 0;
-        let result = assign_wallpapers(
-            &mut images,
-            2,
-            |_| Ok(Vec::new()),
-            |_, _| {
-                calls += 1;
-                if calls == 1 {
-                    Ok(Some("refused".into()))
-                } else {
-                    Err("monitor detached".into())
-                }
-            },
-        );
-        assert_eq!(result.unwrap_err(), "monitor detached");
-        assert_eq!(images.available(), 5);
-    }
-    #[test]
-    fn transient_read_failures_skip_an_image_without_rejecting_it() {
-        for (transient, available) in [(true, 3), (false, 2)] {
-            let mut images = collection(3);
-            let mut skipped = None;
-            assign_wallpapers(
-                &mut images,
-                2,
-                |paths| {
-                    if skipped.is_some() {
-                        assert_eq!(paths.len(), 1);
-                        return Ok(Vec::new());
-                    }
-                    let path = paths[0].clone();
-                    skipped = Some(path.clone());
-                    Ok(vec![Unusable { path, transient }])
-                },
-                |_, _| Ok(None),
-            )
-            .unwrap();
-            assert_eq!(images.available(), available);
-        }
+    fn fallback_status_yields_to_paused_and_clears_with_its_cause() {
+        let root = std::env::temp_dir().join(format!("stillshift-override-{}", seed()));
+        let default = root.join("Default");
+        let broken = root.join("Override");
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::write(default.join("a.jpg"), b"x").unwrap();
+        let mut config = Config {
+            folder: default,
+            ..Config::default()
+        };
+        config.monitors.insert("fixture".into(), broken.clone());
+        let mut app = App::new(config, HWND::default());
+        app.refresh();
+        app.fallbacks = vec![(app.config.monitors["fixture"].clone(), 0)];
+        assert!(app.status().contains("1 monitor(s) using default"));
+        app.config.paused = true;
+        assert!(app.status().ends_with("paused"));
+        app.config.paused = false;
+        let rules = std::mem::take(&mut app.config.monitors);
+        app.refresh();
+        assert!(app.status().ends_with("1 images"));
+        app.config.monitors = rules;
+        app.refresh();
+        assert!(app.status().contains("using default"));
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join("b.jpg"), b"x").unwrap();
+        app.refresh();
+        assert!(app.status().ends_with("2 images"));
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn windows_decoder_accepts_pixels_and_rejects_corrupt_or_vanished_files() {

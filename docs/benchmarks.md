@@ -2,7 +2,7 @@
 
 The results below describe the pre-1.0 build. **Stillshift 1.0.0 has not yet completed its final desktop/memory validation.** Its settings/picker children, rule collections and icon resources require a fresh capture before these baseline numbers can describe it. The release target is under 5,000,000 private bytes after a rotation and after opening/closing both Settings and the folder picker, with a 60-second settle and 20-minute sample. No 100× claim is made.
 
-The current 1.0.0 candidate Windows x64 static-CRT executable is **503,808 bytes**, up **114,688 bytes (29.5%)** from the prior 389,120-byte source build. This is a file-size measurement only; the idle table remains historical until the new capture completes.
+An earlier 1.0.0 candidate Windows x64 static-CRT executable was **503,808 bytes**, up **114,688 bytes (29.5%)** from the prior 389,120-byte source build. This is a file-size measurement only; the idle table remains historical until the new capture completes.
 
 The build with the picker fix met the **under 5,000,000 private bytes at idle** target in this capture. It did **not** meet the 100× memory aspiration: app-only private memory was 52.2× lower than the measured DisplayFusion process set. These observations are not guarantees for other collections, codecs or machines.
 

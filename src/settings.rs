@@ -19,7 +19,12 @@ const FULLSCREEN: u16 = 111;
 const STARTUP: u16 = 112;
 const APPLY: u16 = 113;
 const STATUS: u16 = 114;
-const PROJECT: u16 = 115;
+const STYLE: WINDOW_STYLE =
+    WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
+/// Logical size of the client area laid out by `init`.
+const CONTENT: (i32, i32) = (660, 528);
+/// SS_NOPREFIX | SS_EDITCONTROL: show paths literally and wrap long ones.
+const STATUS_STYLE: u32 = 0x2080;
 
 struct Control {
     hwnd: HWND,
@@ -29,14 +34,17 @@ struct Editor {
     owner: HWND,
     token: u64,
     hwnd: HWND,
+    /// Values last loaded or applied; anything different is a user change.
+    snapshot: Config,
+    startup: bool,
     config: Config,
     monitors: Vec<(String, String)>,
     rule_keys: Vec<Rule>,
     controls: Vec<Control>,
     font: HFONT,
-    dpi: u32,
     close_after_apply: bool,
-    applying: bool,
+    /// Settings sent to the resident and not yet answered.
+    applying: Option<(Config, bool)>,
 }
 #[derive(Clone)]
 enum Rule {
@@ -144,16 +152,16 @@ impl Editor {
         );
     }
     unsafe fn init(&mut self, hotkey: bool) -> Result<(), String> {
-        self.label("Default &folder", (20, 16, 600, 20))?;
+        self.label("Default &folder", (20, 12, 600, 20))?;
         self.edit(
             &self.config.folder.display().to_string(),
             DEFAULT_FOLDER,
-            (20, 40, 518, 26),
+            (20, 32, 518, 26),
         )?;
-        self.button("&Browse...", BROWSE_DEFAULT, (548, 40, 92, 26))?;
+        self.button("&Browse...", BROWSE_DEFAULT, (548, 32, 92, 26))?;
         self.label(
             "Folder overrides — monitor, then resolution, then default",
-            (20, 80, 620, 22),
+            (20, 68, 620, 20),
         )?;
         self.control(
             w!("LISTBOX"),
@@ -164,32 +172,32 @@ impl Editor {
                 | WS_VSCROLL.0
                 | LBS_NOTIFY as u32
                 | LBS_NOINTEGRALHEIGHT as u32,
-            (20, 106, 620, 100),
+            (20, 90, 620, 84),
         )?;
-        self.label("&Rule type", (20, 216, 150, 20))?;
-        self.combo(SCOPE, false, (20, 240, 150, 130))?;
+        self.label("&Rule type", (20, 182, 150, 20))?;
+        self.combo(SCOPE, false, (20, 202, 150, 130))?;
         self.add_string(SCOPE, CB_ADDSTRING, "Monitor");
         self.add_string(SCOPE, CB_ADDSTRING, "Resolution");
         self.send(SCOPE, CB_SETCURSEL, 0);
-        self.label("&Monitor or width x height", (182, 216, 458, 20))?;
-        self.combo(TARGET, true, (182, 240, 458, 220))?;
-        self.label("Override f&older (non-recursive)", (20, 278, 620, 20))?;
-        self.edit("", RULE_FOLDER, (20, 302, 518, 26))?;
-        self.button("Br&owse...", BROWSE_RULE, (548, 302, 92, 26))?;
-        self.button("Add / &update rule", SET_RULE, (20, 338, 155, 28))?;
-        self.button("&Remove selected", REMOVE_RULE, (185, 338, 155, 28))?;
+        self.label("&Monitor or width x height", (182, 182, 458, 20))?;
+        self.combo(TARGET, true, (182, 202, 458, 220))?;
+        self.label("Override f&older (non-recursive)", (20, 234, 620, 20))?;
+        self.edit("", RULE_FOLDER, (20, 254, 518, 26))?;
+        self.button("Br&owse...", BROWSE_RULE, (548, 254, 92, 26))?;
+        self.button("Add / &update rule", SET_RULE, (20, 288, 155, 28))?;
+        self.button("&Remove selected", REMOVE_RULE, (185, 288, 155, 28))?;
         self.label(
             "Missing or empty overrides use the default folder.",
-            (20, 376, 620, 20),
+            (20, 322, 620, 20),
         )?;
-        self.label("&Interval (minutes)", (20, 410, 180, 20))?;
+        self.label("&Interval (minutes)", (20, 354, 180, 20))?;
         self.edit(
             &self.config.minutes.to_string(),
             INTERVAL,
-            (208, 406, 72, 26),
+            (208, 350, 72, 26),
         )?;
-        self.label("Picture f&it", (320, 410, 90, 20))?;
-        self.combo(FIT, false, (414, 406, 226, 140))?;
+        self.label("Picture f&it", (320, 354, 90, 20))?;
+        self.combo(FIT, false, (414, 350, 226, 140))?;
         for value in ["Fill", "Fit", "Stretch", "Center"] {
             self.add_string(FIT, CB_ADDSTRING, value);
         }
@@ -208,54 +216,90 @@ impl Editor {
             "Pause during &fullscreen",
             FULLSCREEN,
             WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-            (20, 446, 300, 26),
+            (20, 382, 300, 26),
         )?;
         self.control(
             w!("BUTTON"),
             "Start with &Windows",
             STARTUP,
             WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32,
-            (330, 446, 310, 26),
+            (330, 382, 310, 26),
         )?;
         self.send(
             FULLSCREEN,
             BM_SETCHECK,
             usize::from(self.config.fullscreen_pause),
         );
-        self.send(STARTUP, BM_SETCHECK, usize::from(startup_enabled()));
+        self.send(STARTUP, BM_SETCHECK, usize::from(self.startup));
         self.label(
             if hotkey {
                 "Ctrl+Win+R: registered"
             } else {
                 "Ctrl+Win+R: unavailable / in use by another app"
             },
-            (20, 482, 620, 20),
+            (20, 414, 450, 20),
         )?;
         self.label(
             concat!("Stillshift ", env!("CARGO_PKG_VERSION")),
-            (20, 510, 150, 22),
+            (490, 414, 150, 20),
         )?;
-        self.button("Project on GitHub", PROJECT, (182, 506, 180, 26))?;
-        self.label("", (20, 540, 620, 38))?;
-        // Assign an id to the status static for accessible error/status text.
-        SetWindowLongPtrW(self.controls.last().unwrap().hwnd, GWLP_ID, STATUS as isize);
+        self.control(w!("STATIC"), "", STATUS, STATUS_STYLE, (20, 438, 620, 40))?;
         self.control(
             w!("BUTTON"),
             "OK",
             IDOK.0 as u16,
             WS_TABSTOP.0 | BS_DEFPUSHBUTTON as u32,
-            (348, 584, 90, 30),
+            (348, 484, 90, 30),
         )?;
-        self.button("Cancel", IDCANCEL.0 as u16, (448, 584, 90, 30))?;
-        self.button("&Apply", APPLY, (548, 584, 92, 30))?;
+        self.button("Cancel", IDCANCEL.0 as u16, (448, 484, 90, 30))?;
+        self.button("&Apply", APPLY, (548, 484, 92, 30))?;
         self.targets();
         self.rules();
-        self.layout();
+        self.place()?;
         let _ = SetFocus(Some(self.get(DEFAULT_FOLDER)));
         Ok(())
     }
-    unsafe fn layout(&mut self) {
-        let scale = |v: i32| (v * self.dpi as i32 + 48) / 96;
+    /// Size and scale the window for its monitor, keeping every control on screen.
+    unsafe fn place(&mut self) -> Result<(), String> {
+        let dpi = GetDpiForWindow(self.hwnd);
+        let mut frame = RECT::default();
+        AdjustWindowRectExForDpi(&mut frame, STYLE, false, WS_EX_CONTROLPARENT, dpi)
+            .map_err(err)?;
+        let mut current = RECT::default();
+        GetWindowRect(self.hwnd, &mut current).map_err(err)?;
+        let mut monitor = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        GetMonitorInfoW(
+            MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST),
+            &mut monitor,
+        )
+        .ok()
+        .map_err(err)?;
+        let (window, layout_dpi) = fit_window(
+            (current.left, current.top),
+            (frame.right - frame.left, frame.bottom - frame.top),
+            CONTENT,
+            bounds(monitor.rcWork),
+            dpi,
+        );
+        SetWindowPos(
+            self.hwnd,
+            None,
+            window.left,
+            window.top,
+            window.right - window.left,
+            window.bottom - window.top,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        )
+        .map_err(err)?;
+        self.layout(layout_dpi);
+        set_window_icons(self.hwnd, dpi);
+        Ok(())
+    }
+    unsafe fn layout(&mut self, dpi: u32) {
+        let scale = |v: i32| scaled(v, dpi);
         let next = CreateFontW(
             -scale(14),
             0,
@@ -294,7 +338,6 @@ impl Editor {
             let _ = DeleteObject(self.font.into());
         }
         self.font = next;
-        set_window_icons(self.hwnd, self.dpi);
     }
     unsafe fn targets(&self) {
         self.send(TARGET, CB_RESETCONTENT, 0);
@@ -377,7 +420,7 @@ impl Editor {
     }
     unsafe fn update_rule(&mut self) -> Result<(), String> {
         let path = PathBuf::from(self.text(RULE_FOLDER));
-        local_folder(&path)?;
+        new_folder(&path)?;
         if self.send(SCOPE, CB_GETCURSEL, 0) == 0 {
             let target = self.text(TARGET);
             let (id, _) = self
@@ -395,12 +438,11 @@ impl Editor {
         Ok(())
     }
     unsafe fn apply(&mut self, close: bool) -> Result<(), String> {
-        if self.applying {
+        if self.applying.is_some() {
             return Ok(());
         }
         let mut config = self.config.clone();
         config.folder = self.text(DEFAULT_FOLDER).into();
-        local_folder(&config.folder)?;
         config.minutes = self
             .text(INTERVAL)
             .parse::<u32>()
@@ -415,12 +457,15 @@ impl Editor {
             _ => return Err("Choose a picture fit".into()),
         };
         config.fullscreen_pause = self.send(FULLSCREEN, BM_GETCHECK, 0) == 1;
-        let mut bytes = self.token.to_le_bytes().to_vec();
-        bytes.push(u8::from(self.send(STARTUP, BM_GETCHECK, 0) == 1));
-        bytes.extend(config.encode()?.bytes());
-        if bytes.len() > MAX_PICKER_REPLY {
-            return Err("Too many folder rules".into());
-        }
+        let startup = self.send(STARTUP, BM_GETCHECK, 0) == 1;
+        let bytes = encode_settings_request(
+            self.token,
+            &SettingsRequest {
+                snapshot: self.snapshot.clone(),
+                edited: config.clone(),
+                startup: (startup != self.startup).then_some(startup),
+            },
+        )?;
         let packet = COPYDATASTRUCT {
             dwData: SETTINGS_DATA,
             cbData: bytes.len() as u32,
@@ -443,9 +488,8 @@ impl Editor {
                 "The running app did not accept settings. Close and reopen Settings.".into(),
             );
         }
-        self.config = config;
         self.close_after_apply = close;
-        self.applying = true;
+        self.applying = Some((config, startup));
         let _ = EnableWindow(self.get(APPLY), false);
         let _ = EnableWindow(self.get(IDOK.0 as u16), false);
         self.set_text(STATUS, "Applying...");
@@ -490,16 +534,6 @@ impl Editor {
                     self.set_text(STATUS, "Rule removed. Choose Apply or OK to save.");
                 }
             }
-            PROJECT => {
-                ShellExecuteW(
-                    Some(self.hwnd),
-                    w!("open"),
-                    w!("https://github.com/kenneweg/multi-monitor-wallpaper-manager"),
-                    None,
-                    None,
-                    SW_SHOWNORMAL,
-                );
-            }
             _ => (),
         }
         Ok(())
@@ -507,8 +541,9 @@ impl Editor {
 }
 enum UiEvent {
     Command(u16, u16),
-    Applied(String),
-    Dpi(u32, RECT),
+    /// Whether the settings were saved, and an error to show.
+    Applied(bool, String),
+    Dpi,
     Close,
 }
 static UI_EVENTS: Mutex<Vec<UiEvent>> = Mutex::new(Vec::new());
@@ -518,7 +553,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_COPYDATA if lp.0 != 0 => {
             let packet = &*(lp.0 as *const COPYDATASTRUCT);
             if packet.dwData == SETTINGS_DATA
-                && packet.cbData >= 2
+                && packet.cbData >= 4
                 && packet.cbData < 131072
                 && packet.cbData % 2 == 0
                 && !packet.lpData.is_null()
@@ -528,9 +563,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     packet.cbData as usize / 2,
                 );
                 if let Ok(mut events) = UI_EVENTS.lock() {
-                    events.push(UiEvent::Applied(String::from_utf16_lossy(
-                        &text[..text.len() - 1],
-                    )));
+                    events.push(UiEvent::Applied(
+                        text[0] != 0,
+                        String::from_utf16_lossy(&text[1..text.len() - 1]),
+                    ));
                 }
                 // Sent messages can run inside GetMessage without making it return.
                 let _ = PostMessageW(Some(hwnd), UI_WAKE, WPARAM(0), LPARAM(0));
@@ -538,7 +574,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             None
         }
-        WM_DPICHANGED => Some(UiEvent::Dpi(wp.0 as u16 as u32, *(lp.0 as *const RECT))),
+        WM_DPICHANGED => Some(UiEvent::Dpi),
         WM_CLOSE => Some(UiEvent::Close),
         WM_DESTROY => {
             PostQuitMessage(0);
@@ -595,14 +631,15 @@ pub(super) unsafe fn run(owner: HWND, token: u64, hotkey: bool) -> Result<(), St
         owner,
         token,
         hwnd: HWND::default(),
+        snapshot: config.clone(),
+        startup: startup_enabled(),
         config,
         monitors: names,
         rule_keys: Vec::new(),
         controls: Vec::new(),
         font: HFONT::default(),
-        dpi: 96,
         close_after_apply: false,
-        applying: false,
+        applying: None,
     });
     let module = GetModuleHandleW(None).map_err(err)?;
     let class = WNDCLASSW {
@@ -620,7 +657,7 @@ pub(super) unsafe fn run(owner: HWND, token: u64, hotkey: bool) -> Result<(), St
         WS_EX_CONTROLPARENT,
         SETTINGS_CLASS,
         w!("Stillshift Settings"),
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+        STYLE,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         660,
@@ -632,32 +669,6 @@ pub(super) unsafe fn run(owner: HWND, token: u64, hotkey: bool) -> Result<(), St
     )
     .map_err(err)?;
     editor.hwnd = hwnd;
-    editor.dpi = GetDpiForWindow(hwnd);
-    let scale = |v| v * editor.dpi as i32 / 96;
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: scale(660),
-        bottom: scale(632),
-    };
-    AdjustWindowRectExForDpi(
-        &mut rect,
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
-        false,
-        WS_EX_CONTROLPARENT,
-        editor.dpi,
-    )
-    .map_err(err)?;
-    SetWindowPos(
-        hwnd,
-        None,
-        0,
-        0,
-        rect.right - rect.left,
-        rect.bottom - rect.top,
-        SWP_NOMOVE | SWP_NOZORDER,
-    )
-    .map_err(err)?;
     editor.init(hotkey)?;
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
@@ -685,8 +696,10 @@ pub(super) unsafe fn run(owner: HWND, token: u64, hotkey: bool) -> Result<(), St
                         editor.set_text(STATUS, &e);
                     }
                 }
-                UiEvent::Applied(text) => {
-                    editor.applying = false;
+                UiEvent::Applied(saved, text) => {
+                    if let Some(applied) = editor.applying.take().filter(|_| saved) {
+                        (editor.snapshot, editor.startup) = applied;
+                    }
                     let _ = EnableWindow(editor.get(APPLY), true);
                     let _ = EnableWindow(editor.get(IDOK.0 as u16), true);
                     if text.is_empty() && editor.close_after_apply {
@@ -702,18 +715,8 @@ pub(super) unsafe fn run(owner: HWND, token: u64, hotkey: bool) -> Result<(), St
                         );
                     }
                 }
-                UiEvent::Dpi(dpi, rect) => {
-                    editor.dpi = dpi;
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        rect.left,
-                        rect.top,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
-                    editor.layout();
+                UiEvent::Dpi => {
+                    let _ = editor.place();
                 }
                 UiEvent::Close => {
                     let _ = DestroyWindow(hwnd);
@@ -766,7 +769,7 @@ mod tests {
                 UI_EVENTS.lock().unwrap().pop(),
                 Some(UiEvent::Command(APPLY, 0))
             ));
-            let text = wide("");
+            let text = [1u16, 0];
             let packet = COPYDATASTRUCT {
                 dwData: SETTINGS_DATA,
                 cbData: (text.len() * 2) as u32,
@@ -783,7 +786,7 @@ mod tests {
             );
             assert!(PeekMessageW(&mut msg, Some(hwnd), UI_WAKE, UI_WAKE, PM_REMOVE).as_bool());
             assert!(
-                matches!(UI_EVENTS.lock().unwrap().pop(),Some(UiEvent::Applied(text)) if text.is_empty())
+                matches!(UI_EVENTS.lock().unwrap().pop(),Some(UiEvent::Applied(true, text)) if text.is_empty())
             );
             DestroyWindow(hwnd).unwrap();
             UnregisterClassW(class_name, Some(module.into())).unwrap();

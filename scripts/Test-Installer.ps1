@@ -35,8 +35,8 @@ function Wait-Resident([int]$PreviousPid = 0) {
     } while ([DateTime]::UtcNow -lt $deadline)
     throw 'Expected resident did not start'
 }
-function Install([string]$Tasks) {
-    $process = Start-Process $installer -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/TASKS="'+$Tasks+'"')) -PassThru
+function Install([string[]]$Options = @()) {
+    $process = Start-Process $installer -ArgumentList (@('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') + $Options) -PassThru
     if (!$process.WaitForExit(60000)) { throw 'Installer timed out' }
     if ($process.ExitCode -ne 0) { throw 'Silent install failed' }
 }
@@ -52,7 +52,7 @@ try {
     Set-ItemProperty $run -Name Stillshift -Value ('"'+$exe+'"')
     Start-Process $exe | Out-Null
     $manualPid = Wait-Resident
-    Install 'startup'
+    Install '/TASKS="startup"'
     $installedPid = Wait-Resident $manualPid
     if (Get-Process -Id $manualPid -ErrorAction SilentlyContinue) { throw 'Manual resident survived install' }
     if (!(Test-Path $exe) -or !(Test-Path (Join-Path $app 'unins000.exe'))) { throw 'Installed program or uninstaller missing' }
@@ -67,15 +67,24 @@ try {
     if ([IO.File]::ReadAllText($config) -ne $text) { throw 'Manual preferences changed during install' }
     if (@(Get-Process stillshift).Count -ne 1) { throw 'Install left multiple residents' }
     # Upgrade an already installed, running copy and disable startup.
-    Install ''
+    Install '/TASKS=""'
     $upgradedPid = Wait-Resident $installedPid
     if (Get-Process -Id $installedPid -ErrorAction SilentlyContinue) { throw 'Previous resident survived upgrade' }
     if (@(Get-Process stillshift).Count -ne 1) { throw 'Upgrade left multiple residents' }
     if (Get-ItemProperty $run -Name Stillshift -ErrorAction SilentlyContinue) { throw 'Deselected startup entry survived upgrade' }
     if ([IO.File]::ReadAllText($config) -ne $text) { throw 'Upgrade changed preferences' }
+    # Without /TASKS an upgrade keeps the choice made in the app since the last install.
+    Set-ItemProperty $run -Name Stillshift -Value ('"'+$exe+'"')
+    Install
+    $enabledPid = Wait-Resident $upgradedPid
+    if ((Get-ItemProperty $run).Stillshift -ne ('"'+$exe+'"')) { throw 'Default upgrade lost startup enabled in the app' }
+    Remove-ItemProperty $run -Name Stillshift
+    Install
+    $disabledPid = Wait-Resident $enabledPid
+    if (Get-ItemProperty $run -Name Stillshift -ErrorAction SilentlyContinue) { throw 'Default upgrade restored startup disabled in the app' }
     # Upgrade again with startup, then verify a running-copy uninstall removes it.
-    Install 'startup'
-    [void](Wait-Resident $upgradedPid)
+    Install '/TASKS="startup"'
+    [void](Wait-Resident $disabledPid)
     $process = Start-Process (Join-Path $app 'unins000.exe') -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -PassThru
     if (!$process.WaitForExit(60000) -or $process.ExitCode -ne 0) { throw 'Silent uninstall failed' }
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
