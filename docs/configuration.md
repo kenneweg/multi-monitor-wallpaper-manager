@@ -32,7 +32,7 @@ Startup uses only the current user's `HKCU\Software\Microsoft\Windows\CurrentVer
 .\stillshift.exe --exit
 ```
 
-GUI executables return immediately in an interactive PowerShell prompt. For scripted diagnostics use `Start-Process -Wait -PassThru` and check `ExitCode`. Without `--report`, diagnostic output is shown in a native message box. Reports can contain personal filenames and should be kept private. `--next` queues a request; successful command dispatch does not prove that Windows changed the wallpaper. Inspect the state afterwards.
+GUI executables return immediately in an interactive PowerShell prompt. For scripted diagnostics use `Start-Process -Wait -PassThru` and check `ExitCode`. Without `--report`, diagnostic output is shown in a native message box. With `--report`, errors are written to that file with a nonzero exit status and no modal dialog. Reports can contain personal filenames and should be kept private. `--next` queues a request; successful command dispatch does not prove that Windows changed the wallpaper. Inspect the state afterwards.
 
 `--simulate-events` queues the topology reconciliation path for development tests; it does not alter monitor settings. Physical disconnect/reconnect and sleep/wake testing are separate checks. 
 

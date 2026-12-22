@@ -20,7 +20,7 @@ use windows::{
             WindowsAndMessaging::*,
         },
     },
-    core::{BOOL, Interface, PCWSTR, PWSTR, w},
+    core::{BOOL, HRESULT, Interface, PCWSTR, PWSTR, w},
 };
 
 const CLASS: PCWSTR = w!("Stillshift.EventWindow.v1");
@@ -108,6 +108,16 @@ fn notify(text: &str) {
     }
 }
 pub fn fatal(text: &str) {
+    // Explicit report mode must stay non-interactive, including startup errors.
+    let mut args = std::env::args_os();
+    while let Some(arg) = args.next() {
+        if arg == "--report" {
+            if let Some(path) = args.next() {
+                let _ = std::fs::write(path, format!("error={text}\n"));
+                return;
+            }
+        }
+    }
     notify(text);
 }
 
@@ -360,10 +370,10 @@ unsafe extern "system" fn fullscreen_window(hwnd: HWND, parameter: LPARAM) -> BO
 }
 fn fullscreen() -> bool {
     unsafe {
-        if let Ok(state) = SHQueryUserNotificationState() {
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE {
-                return true;
-            }
+        if SHQueryUserNotificationState().is_ok_and(|state| {
+            state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
+        }) {
+            return true;
         }
         // Notification suitability alone can accept notifications while an unfocused
         // fullscreen game remains visible on a different monitor.
@@ -629,8 +639,12 @@ unsafe fn operation(mode: &str, input: &str) -> Result<String, String> {
             .SetTitle(w!("Stillshift — choose a local wallpaper folder"))
             .map_err(err)?;
         let owner = FindWindowW(CLASS, None).ok();
-        if dialog.Show(owner).is_err() {
-            return Ok(String::new());
+        match dialog.Show(owner) {
+            Ok(()) => (),
+            Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
+                return Ok(String::new());
+            }
+            Err(e) => return Err(err(e)),
         }
         let chosen = ComString(
             dialog
@@ -849,11 +863,15 @@ impl App {
                 continue;
             }
             self.status(format!(
-                "Stillshift — {} images; {} ms; {}",
+                "Stillshift — {} images; last change {} ms",
                 self.collection.available(),
-                started.elapsed().as_millis(),
-                outcome
+                started.elapsed().as_millis()
             ));
+            // Keep benchmark details out of the user-facing tray menu/tooltip.
+            let diagnostic = format!("{}; {}", self.status, outcome);
+            unsafe {
+                let _ = SetWindowTextW(self.hwnd, PCWSTR(wide(diagnostic).as_ptr()));
+            }
             return Ok(());
         }
         Err("No usable wallpapers; desktop unchanged".into())
@@ -959,6 +977,9 @@ pub fn run() -> Result<(), String> {
             "--simulate-events" => command = Some(SIMULATE),
             _ => return Err("Usage: stillshift [--folder PATH] [--interval-minutes 1..10080] [--startup on|off] [--dry-run | --inspect | --check-fullscreen] [--report FILE] [--next | --exit | --simulate-events]".into()),
         }
+    }
+    if report.is_some() && !(dry_run || inspect || check_fullscreen) {
+        return Err("--report requires --dry-run, --inspect or --check-fullscreen".into());
     }
     if let Some(message) = command {
         if dry_run || inspect || folder.is_some() || minutes.is_some() || startup_option.is_some() {
@@ -1137,7 +1158,12 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
             if FindNextChangeNotification(app.watch.handles[index].0).is_err() {
                 app.watch.handles.clear();
             }
-            SetTimer(Some(hwnd), RECONCILE_TIMER, 500, None);
+            SetTimer(
+                Some(hwnd),
+                RECONCILE_TIMER,
+                if app.topology_pending { 1500 } else { 500 },
+                None,
+            );
         }
         let mut message = MSG::default();
         while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
@@ -1158,14 +1184,20 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
                     }
                     app.rotate(true)
                 }
-                WM_TIMER if message.wParam.0 == ROTATE_TIMER => app.rotate(false),
+                WM_TIMER if message.wParam.0 == ROTATE_TIMER => {
+                    if app.topology_pending {
+                        Ok(())
+                    } else {
+                        app.rotate(false)
+                    }
+                }
                 WM_TIMER if message.wParam.0 == RECONCILE_TIMER => {
                     let _ = KillTimer(Some(hwnd), RECONCILE_TIMER);
-                    app.refresh();
                     if app.topology_pending {
                         app.topology_pending = false;
                         app.rotate(false)
                     } else {
+                        app.refresh();
                         Ok(())
                     }
                 }
@@ -1189,6 +1221,7 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
                 }
 
                 DISPLAY_EVENT | SIMULATE | RESUME_EVENT => {
+                    let _ = KillTimer(Some(hwnd), ROTATE_TIMER);
                     app.topology_pending = true;
                     SetTimer(Some(hwnd), RECONCILE_TIMER, 1500, None);
                     Ok(())
