@@ -18,7 +18,7 @@ Stillshift puts a different wallpaper on each monitor and changes them together 
 | Idle working set (median) | 21.18 MB | ≈198.22 MB | 9.4× lower |
 | Idle CPU | 0.0026% of one core | ≈1.2% of one core | ≈1.20 percentage points lower |
 | Executable size | 0.389 MB | ≈13.44 MB (main executable) | 34.5× smaller |
-| Processes running | 1 (+ 1 retained DF service) | 4 | 2 fewer total |
+| Processes running | 1 | 4 | 3 fewer |
 
 Measured on Windows 11 Pro x64 on 2026-12-22 UTC with the same folder, two monitors and an hourly schedule: Stillshift for 20 minutes after picker use and rotation, DisplayFusion Pro 9.8 for 21.1 minutes at a different time.
 DisplayFusion does much more than wallpapers, and its memory and CPU figures combine all four processes; Stillshift's figures exclude the retained DisplayFusion service (37.31 MB private).
