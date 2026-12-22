@@ -123,6 +123,7 @@ fn notify(text: &str) {
             MB_OK | MB_ICONINFORMATION,
         );
     }
+    // Tray clicks made while the box was open must not open the menu afterwards.
     EVENTS.fetch_and(!TRAY_EVENT, Ordering::Relaxed);
 }
 pub fn fatal(text: &str) {

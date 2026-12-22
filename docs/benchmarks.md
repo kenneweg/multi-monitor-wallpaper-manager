@@ -1,6 +1,6 @@
 # Measured performance
 
-The final fixed build met the **under 5,000,000 private bytes at idle** target in this capture. It did **not** meet the 100× memory aspiration: app-only private memory was 52.2× lower than the measured DisplayFusion process set. These observations are not guarantees for other collections, codecs or machines.
+The build with the picker fix met the **under 5,000,000 private bytes at idle** target in this capture. It did **not** meet the 100× memory aspiration: app-only private memory was 52.2× lower than the measured DisplayFusion process set. These observations are not guarantees for other collections, codecs or machines.
 
 ## Comparison
 
@@ -32,7 +32,7 @@ The Stillshift capture ran from 2026-12-22T17:36:41.7663023Z to 2026-12-22T17:56
 
 The protected DisplayFusion service could not be stopped without administrator rights and remains running. It is **not eliminated memory**. Stillshift plus that service had median combined private bytes of 41,279,488 (41.28 MB), a 4.9× reduction versus the original four-process set. The process-count row includes that retained service. Summed working sets can double-count shared pages.
 
-The final Stillshift executable is **389,120 bytes** (optimized Windows x64, static CRT). DisplayFusion's main executable was **13,443,008 bytes**; all four executable files totaled **25,661,712 bytes**, excluding DLLs and installation assets. The table compares the main executable only.
+The final Stillshift executable is **389,120 bytes** (optimized Windows x64, static CRT). The memory, CPU and rotation captures used the preceding 389,632-byte build; the only later code change is how folder picker failures are reported. DisplayFusion's main executable was **13,443,008 bytes**; all four executable files totaled **25,661,712 bytes**, excluding DLLs and installation assets. The table compares the main executable only.
 
 ## Picker memory regression and fix
 
@@ -49,7 +49,7 @@ All eight five-second settled CPU windows measured no increment. In-process canc
 
 ## Rotation cost and presentation limits
 
-Three final-build two-monitor requests took **30–43 ms** inside the application (median 37 ms). External dispatch-to-observed-completion measurements were 77.978, 78.035, 63.569 ms; their 50-ms observation interval adds latency. Process CPU deltas up to the reporting point were 46.875, 31.250, 31.250 ms. Per-monitor API completion times, in microseconds from the first call's start, were 1783,3078; 1643,3035; 1349,2572. The resident's lifetime peak commit after the measured rotations was 4,218,880 bytes, and lifetime peak working set 25,542,656 bytes. These are not isolated per-rotation allocation peaks.
+Three two-monitor requests took **30–43 ms** inside the application (median 37 ms). External dispatch-to-observed-completion measurements were 77.978, 78.035, 63.569 ms; their 50-ms observation interval adds latency. Process CPU deltas up to the reporting point were 46.875, 31.250, 31.250 ms. Per-monitor API completion times, in microseconds from the first call's start, were 1783,3078; 1643,3035; 1349,2572. The resident's lifetime peak commit after the measured rotations was 4,218,880 bytes, and lifetime peak working set 25,542,656 bytes. These are not isolated per-rotation allocation peaks.
 
 An earlier one-second capture observed a natural DisplayFusion rotation. Its surrounding 5.991580-second provider window accumulated **2.093750 CPU seconds** across four processes, with a sampled combined private peak of **313.785 MiB**. It includes background activity. A file observer lost the old generated cache name when DisplayFusion alternated names; the new cache timestamp corroborated the event, but precise request-to-display latency was not measured. No DisplayFusion rotation was forced. The endpoints are not comparable to Stillshift's synchronous API timings, so no rotation-speed ratio appears in the README.
 
