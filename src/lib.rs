@@ -116,7 +116,7 @@ impl Config {
     }
     /// Apply only what an editor changed since its snapshot, and list newly set folders.
     /// Pausing is not editable there, so it always keeps its current value.
-    pub fn merge(&self, snapshot: &Self, edited: Self) -> (Self, Vec<PathBuf>) {
+    pub fn merge(&self, snapshot: &Self, edited: Self) -> Result<(Self, Vec<PathBuf>), String> {
         let mut changed = Vec::new();
         let mut merged = self.clone();
         if edited.folder != snapshot.folder {
@@ -143,9 +143,21 @@ impl Config {
         }
         changed.extend(new_rules(&snapshot.monitors, &edited.monitors));
         changed.extend(new_rules(&snapshot.resolutions, &edited.resolutions));
-        merged.monitors = edited.monitors;
-        merged.resolutions = edited.resolutions;
-        (merged, changed)
+        if edited.monitors != snapshot.monitors {
+            merged.monitors = edited.monitors;
+        }
+        if edited.resolutions != snapshot.resolutions {
+            merged.resolutions = edited.resolutions;
+        }
+        if merged.folder.as_os_str().is_empty() {
+            return Err("Choose a default folder before saving".into());
+        }
+        Ok((merged, changed))
+    }
+    pub fn same_folders(&self, other: &Self) -> bool {
+        self.folder == other.folder
+            && self.monitors == other.monitors
+            && self.resolutions == other.resolutions
     }
 }
 
@@ -824,7 +836,7 @@ mod tests {
             fit: Fit::Center,
             ..snapshot.clone()
         };
-        let (merged, changed) = resident.merge(&snapshot, edited.clone());
+        let (merged, changed) = resident.merge(&snapshot, edited.clone()).unwrap();
         assert!(changed.is_empty());
         resident.fit = Fit::Center;
         assert_eq!(merged, resident);
@@ -833,14 +845,17 @@ mod tests {
             minutes: 30,
             ..edited
         };
-        let (merged, changed) = resident.merge(&snapshot, edited);
+        let (merged, changed) = resident.merge(&snapshot, edited).unwrap();
         assert_eq!(changed, [PathBuf::from("typed")]);
         assert_eq!((merged.minutes, merged.paused), (30, true));
         assert_eq!(merged.folder, PathBuf::from("typed"));
     }
     #[test]
     fn only_newly_set_rules_need_an_available_folder() {
-        let mut snapshot = Config::default();
+        let mut snapshot = Config {
+            folder: "default".into(),
+            ..Config::default()
+        };
         snapshot.monitors.insert("kept".into(), "unplugged".into());
         snapshot
             .monitors
@@ -850,9 +865,27 @@ mod tests {
         edited.monitors.remove("removed");
         edited.monitors.insert("added".into(), "new".into());
         edited.resolutions.insert(SCREEN, "after".into());
-        let (merged, changed) = snapshot.merge(&snapshot, edited.clone());
+        let (merged, changed) = snapshot.merge(&snapshot, edited.clone()).unwrap();
         assert_eq!(merged, edited);
         assert_eq!(changed, [PathBuf::from("new"), PathBuf::from("after")]);
+    }
+    #[test]
+    fn saving_requires_a_default_folder_but_not_an_edited_one() {
+        let empty = Config::default();
+        let mut edited = empty.clone();
+        edited.resolutions.insert(SCREEN, "override".into());
+        assert!(empty.merge(&empty, edited.clone()).is_err());
+        let resident = Config {
+            folder: "unplugged".into(),
+            ..Config::default()
+        };
+        let (merged, changed) = resident.merge(&empty, edited).unwrap();
+        assert_eq!(merged.folder, resident.folder);
+        assert_eq!(changed, [PathBuf::from("override")]);
+        assert!(!merged.same_folders(&resident));
+        assert!(resident.merge(&resident, empty).is_err());
+        let (merged, changed) = resident.merge(&resident, resident.clone()).unwrap();
+        assert!(changed.is_empty() && merged == resident);
     }
     #[test]
     fn fixed_content_always_fits_the_work_area() {

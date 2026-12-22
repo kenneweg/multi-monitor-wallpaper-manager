@@ -31,9 +31,6 @@ Startup uses only the current user's `HKCU\Software\Microsoft\Windows\CurrentVer
 # Configure and start (only one manager instance allowed).
 .\stillshift.exe --folder 'C:\Wallpapers' --interval-minutes 60 --startup on
 
-# Validate executable icon resources, version and per-monitor-v2 awareness silently.
-.\stillshift.exe --self-check --report "$env:TEMP\stillshift-self-check.txt"
-
 # Exit the running instance.
 .\stillshift.exe --exit
 ```

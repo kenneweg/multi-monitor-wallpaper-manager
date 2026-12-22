@@ -15,12 +15,10 @@ function Invoke-Report([string[]]$Arguments, [string]$Report, [int]$ExpectedCode
 try {
     $badInterval = Invoke-Report -Arguments @('--interval-minutes','0') -Report (Join-Path $scratch 'bad-interval.txt') -ExpectedCode 1
     if (!$badInterval.StartsWith('error=')) { throw 'Malformed-interval error report missing' }
-    $conflict = Invoke-Report -Arguments @('--self-check','--inspect') -Report (Join-Path $scratch 'conflict.txt') -ExpectedCode 1
+    $conflict = Invoke-Report -Arguments @('--dry-run','--inspect') -Report (Join-Path $scratch 'conflict.txt') -ExpectedCode 1
     if (!$conflict.StartsWith('error=')) { throw 'Conflicting diagnostic modes did not fail' }
-    $selfCheck = Invoke-Report -Arguments @('--self-check') -Report (Join-Path $scratch 'self-check.txt') -ExpectedCode 0
-    $values = ConvertFrom-StringData $selfCheck
-    if ($values.version -ne '1.0.0' -or $values.icons -ne '17' -or $values.dpi -ne 'per-monitor-v2') { throw 'Version, icon or DPI self-check failed' }
-    'CLI reports, resource icons, DPI and version verified without desktop interaction.'
+    if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne '1.0.0') { throw 'Executable version resource is incorrect' }
+    'CLI reports and version resource verified without desktop interaction.'
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force
 }

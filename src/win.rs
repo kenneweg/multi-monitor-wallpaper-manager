@@ -1207,8 +1207,30 @@ fn position(fit: Fit) -> DESKTOP_WALLPAPER_POSITION {
         Fit::Center => DWPOS_CENTER,
     }
 }
+type Targets = Vec<(String, Resolution)>;
+fn targets(monitors: &[(ComString, RECT)]) -> Targets {
+    monitors
+        .iter()
+        .map(|(id, rect)| {
+            let id = unsafe { id.path() };
+            (id.to_string_lossy().to_string(), resolution(*rect))
+        })
+        .collect()
+}
+unsafe fn attached_targets() -> Result<Targets, String> {
+    let _com = Com::new()?;
+    Ok(targets(&monitors(&desktop()?)?))
+}
+unsafe fn set_position(fit: Fit) -> Result<(), String> {
+    let _com = Com::new()?;
+    desktop()?.SetPosition(position(fit)).map_err(err)
+}
 /// Return benchmark details and the override folders that fell back to the default.
-unsafe fn apply(config: &Config, folders: &mut Folders) -> Result<(String, Vec<PathBuf>), String> {
+unsafe fn apply(
+    config: &Config,
+    folders: &mut Folders,
+    attached: &mut Targets,
+) -> Result<(String, Vec<PathBuf>), String> {
     let cpu_start = process_cpu_ticks()?;
     let _com = Com::new()?;
     let wall = desktop()?;
@@ -1216,16 +1238,13 @@ unsafe fn apply(config: &Config, folders: &mut Folders) -> Result<(String, Vec<P
     if monitors.is_empty() {
         return Err("No attached monitors; waiting for display change".into());
     }
-    let targets: Vec<_> = monitors
-        .iter()
-        .map(|(id, rect)| (id.path().to_string_lossy().to_string(), resolution(*rect)))
-        .collect();
+    *attached = targets(&monitors);
     let mut start = None;
     let mut times = Vec::new();
     let fallbacks = assign_wallpapers(
         config,
         folders,
-        &targets,
+        attached,
         |paths| unusable(paths),
         |index, path| {
             if start.is_none() {
@@ -1272,6 +1291,8 @@ unsafe fn apply(config: &Config, folders: &mut Folders) -> Result<(String, Vec<P
 struct App {
     config: Config,
     folders: Folders,
+    /// Monitors found by the last requested rotation, even a deferred one.
+    targets: Targets,
     /// Override folders replaced by the default in the last rotation, one entry per
     /// monitor, with the usable images each still had.
     fallbacks: Vec<(PathBuf, usize)>,
@@ -1292,6 +1313,7 @@ impl App {
         Self {
             config,
             folders: Folders::default(),
+            targets: Targets::new(),
             fallbacks: Vec::new(),
             settings: None,
             watch: Watch {
@@ -1319,7 +1341,11 @@ impl App {
             .iter()
             .filter(|(folder, left)| self.usable(folder).is_some_and(|now| now <= *left))
             .count();
-        if self.folder_unavailable || self.config.folder.as_os_str().is_empty() {
+        let without_images = self.targets.iter().any(|(monitor, resolution)| {
+            let (folder, _) = self.folders.resolve(&self.config, monitor, *resolution);
+            self.usable(&folder).unwrap_or(0) == 0
+        });
+        if self.folder_unavailable && without_images {
             "Stillshift — folder unavailable; choose a local folder".into()
         } else if let Some(error) = &self.error {
             format!("Stillshift — {error}")
@@ -1433,11 +1459,17 @@ impl App {
         self.show(outcome.as_deref().unwrap_or_default());
         outcome.map(|_| ())
     }
+    fn defer(&mut self) -> Result<String, String> {
+        self.pending = true;
+        if let Ok(targets) = unsafe { attached_targets() } {
+            self.targets = targets;
+        }
+        Ok(String::new())
+    }
     /// Return benchmark details, or an empty string when the rotation is deferred.
     fn try_rotate(&mut self, manual: bool) -> Result<String, String> {
         if self.config.paused && !manual {
-            self.pending = true;
-            return Ok(String::new());
+            return self.defer();
         }
         if !manual && self.config.fullscreen_pause && fullscreen() {
             if self.hooks.foreground.is_none() {
@@ -1446,15 +1478,15 @@ impl App {
             }
             // Close the inspection/subscription race without periodic retry polling.
             if fullscreen() {
-                self.pending = true;
-                return Ok(String::new());
+                return self.defer();
             }
         }
         self.pending = false;
         self.hooks = Hooks::default();
         let started = Instant::now();
         self.refresh();
-        let (diagnostic, fallbacks) = unsafe { apply(&self.config, &mut self.folders) }?;
+        let (diagnostic, fallbacks) =
+            unsafe { apply(&self.config, &mut self.folders, &mut self.targets) }?;
         self.fallbacks = fallbacks
             .into_iter()
             .map(|folder| {
@@ -1603,6 +1635,31 @@ impl App {
         }
         Ok(())
     }
+    /// Take over saved settings, changing wallpapers only for new folders or rules, or
+    /// for a rotation that fullscreen pause no longer defers.
+    fn adopt(&mut self, config: Config) -> Result<(), String> {
+        let old = std::mem::replace(&mut self.config, config);
+        let new_folders = !self.config.same_folders(&old);
+        if new_folders {
+            self.refresh();
+        }
+        let resume = self.pending && !self.config.paused && !self.config.fullscreen_pause;
+        let timer = if new_folders || resume {
+            // rotate() re-arms the timer and keeps its own failure in the status.
+            let _ = self.rotate(false);
+            Ok(())
+        } else if self.config.minutes != old.minutes {
+            self.timer()
+        } else {
+            Ok(())
+        };
+        if self.config.fit != old.fit {
+            unsafe { set_position(self.config.fit) }.map_err(|e| {
+                format!("Settings saved; picture fit will apply at the next change: {e}")
+            })?;
+        }
+        timer
+    }
     fn apply_settings(&mut self) {
         let request = SETTINGS_REPLY.lock().ok().and_then(|mut r| r.take());
         let Some((window, bytes)) = request else {
@@ -1623,9 +1680,8 @@ impl App {
         let mut saved = false;
         let result = (|| {
             let request = parse_settings_request(&bytes, token)?;
-            let (mut config, changed) = self.config.merge(&request.snapshot, request.edited);
+            let (config, changed) = self.config.merge(&request.snapshot, request.edited)?;
             changed.iter().try_for_each(|path| new_folder(path))?;
-            normalize_config(&mut config);
             let old_startup = startup_enabled();
             if let Some(enabled) = request.startup {
                 startup(enabled)?;
@@ -1637,25 +1693,7 @@ impl App {
                 return Err(e);
             }
             saved = true;
-            self.config = config;
-            if !self.config.fullscreen_pause || self.config.paused {
-                self.hooks = Hooks::default();
-            }
-            self.refresh();
-            // Applying a fit explicitly also updates the existing desktop while paused.
-            let fit = (|| unsafe {
-                let _com = Com::new()?;
-                desktop()?
-                    .SetPosition(position(self.config.fit))
-                    .map_err(err)
-            })();
-            if let Err(e) = fit {
-                self.error = Some(e.clone());
-                self.show("");
-                return Err(format!("Settings saved; picture fit could not apply: {e}"));
-            }
-            let _ = self.rotate(false);
-            Ok::<_, String>(())
+            self.adopt(config)
         })();
         unsafe {
             // Same-process temporary sender: the dialog copies this text before returning.
@@ -1710,45 +1748,6 @@ fn seed() -> u64 {
         ^ std::process::id() as u64
 }
 
-unsafe fn self_check() -> Result<String, String> {
-    if !AreDpiAwarenessContextsEqual(
-        GetThreadDpiAwarenessContext(),
-        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    )
-    .as_bool()
-    {
-        return Err("Per-monitor-v2 DPI awareness is unavailable".into());
-    }
-    for (id, sizes) in [
-        (1, &[16, 20, 24, 32, 40, 48, 64, 128, 256][..]),
-        (2, &[16, 20, 24, 32][..]),
-        (3, &[16, 20, 24, 32][..]),
-    ] {
-        for size in sizes {
-            let icon = resource_icon(id, *size)?;
-            let mut info = ICONINFO::default();
-            let result = GetIconInfo(icon, &mut info).map_err(err);
-            let mut bitmap = BITMAP::default();
-            let pixels = GetObjectW(
-                info.hbmColor.into(),
-                size_of::<BITMAP>() as i32,
-                Some((&mut bitmap as *mut BITMAP).cast()),
-            );
-            let _ = DeleteObject(info.hbmColor.into());
-            let _ = DeleteObject(info.hbmMask.into());
-            let _ = DestroyIcon(icon);
-            result?;
-            if pixels == 0 || bitmap.bmWidth != *size || bitmap.bmHeight != *size {
-                return Err("Icon resource dimensions are incorrect".into());
-            }
-        }
-    }
-    Ok(format!(
-        "version={}\nicons=17\ndpi=per-monitor-v2\n",
-        env!("CARGO_PKG_VERSION")
-    ))
-}
-
 pub fn run() -> Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1780,7 +1779,6 @@ pub fn run() -> Result<(), String> {
     let mut startup_option = None;
     let mut dry_run = false;
     let mut inspect = false;
-    let mut check = false;
     let mut exit = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -1791,28 +1789,15 @@ pub fn run() -> Result<(), String> {
             "--report" => report = Some(PathBuf::from(iter.next().ok_or("Missing report path")?)),
             "--dry-run" => dry_run = true,
             "--inspect" => inspect = true,
-            "--self-check" => check = true,
             "--exit" => exit = true,
-            _ => return Err("Usage: stillshift [--folder PATH] [--interval-minutes 1..10080] [--startup on|off] [--dry-run | --inspect | --self-check] [--report FILE] [--exit]".into()),
+            _ => return Err("Usage: stillshift [--folder PATH] [--interval-minutes 1..10080] [--startup on|off] [--dry-run | --inspect] [--report FILE] [--exit]".into()),
         }
     }
-    if report.is_some() && !(dry_run || inspect || check) {
-        return Err("--report requires --dry-run, --inspect or --self-check".into());
+    if report.is_some() && !(dry_run || inspect) {
+        return Err("--report requires --dry-run or --inspect".into());
     }
-    if u8::from(dry_run) + u8::from(inspect) + u8::from(check) > 1 {
+    if dry_run && inspect {
         return Err("Choose one diagnostic mode".into());
-    }
-    if check {
-        if exit || folder.is_some() || minutes.is_some() || startup_option.is_some() {
-            return Err("Self-check cannot configure the app".into());
-        }
-        let text = unsafe { self_check() }?;
-        if let Some(path) = report {
-            std::fs::write(path, text).map_err(err)?;
-        } else {
-            return Err("Self-check requires --report FILE".into());
-        }
-        return Ok(());
     }
     if exit {
         if dry_run || inspect || folder.is_some() || minutes.is_some() || startup_option.is_some() {
@@ -1857,13 +1842,7 @@ pub fn run() -> Result<(), String> {
             }
             folders.bags.insert(folder, bag);
         }
-        let targets = unsafe {
-            let _com = Com::new()?;
-            monitors(&desktop()?)?
-                .into_iter()
-                .map(|(id, rect)| (id.path().to_string_lossy().to_string(), resolution(rect)))
-                .collect::<Vec<_>>()
-        };
+        let targets = unsafe { attached_targets() }?;
         let mut plan = Vec::new();
         // Every image was decoded above.
         let fallbacks = assign_wallpapers(
@@ -1953,12 +1932,11 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
     app.refresh();
     app.register_hotkey();
     app.add_icon();
+    let _ = app.rotate(false);
     if app.config.folder.as_os_str().is_empty() {
         if let Err(e) = app.command(2) {
             notify(&e);
         }
-    } else {
-        let _ = app.rotate(false);
     }
     app.timer()?;
     let mut running = true;
@@ -2290,6 +2268,10 @@ mod tests {
         assert!(!recorded(WM_MOUSEMOVE));
         assert!(!recorded(WM_RBUTTONDOWN));
     }
+    const FIXTURE: Resolution = Resolution {
+        width: 3840,
+        height: 2160,
+    };
     const SCREEN: Bounds = Bounds {
         left: -1920,
         top: 0,
@@ -2362,7 +2344,53 @@ mod tests {
         assert!(app.status().contains("Not enough usable images"));
         std::fs::remove_dir_all(&dir).unwrap();
         app.refresh();
+        assert!(app.status().contains("Not enough usable images"));
+        app.targets = vec![("fixture".into(), FIXTURE)];
         assert!(app.status().contains("folder unavailable"));
+    }
+    #[test]
+    fn a_missing_default_is_reported_only_when_a_monitor_needs_it() {
+        let root = std::env::temp_dir().join(format!("stillshift-default-{}", seed()));
+        let images = root.join("Override");
+        std::fs::create_dir_all(&images).unwrap();
+        std::fs::write(images.join("a.jpg"), b"x").unwrap();
+        let mut config = Config {
+            folder: root.join("Unplugged"),
+            ..Config::default()
+        };
+        config.monitors.insert("covered".into(), images);
+        let mut app = App::new(config, HWND::default());
+        app.targets = vec![("covered".into(), FIXTURE)];
+        app.refresh();
+        assert!(app.status().ends_with("1 images"));
+        app.targets.push(("other".into(), FIXTURE));
+        assert!(app.status().contains("folder unavailable"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn while_paused_only_folder_or_rule_changes_mark_a_pending_rotation() {
+        let root = std::env::temp_dir().join(format!("stillshift-adopt-{}", seed()));
+        std::fs::create_dir_all(&root).unwrap();
+        let config = Config {
+            folder: root.clone(),
+            paused: true,
+            ..Config::default()
+        };
+        let mut app = App::new(config.clone(), HWND::default());
+        app.adopt(config.clone()).unwrap();
+        assert!(!app.pending);
+        let mut config = Config {
+            minutes: 15,
+            fullscreen_pause: true,
+            ..config
+        };
+        app.adopt(config.clone()).unwrap();
+        assert!(!app.pending);
+        assert_eq!(app.config, config);
+        config.resolutions.insert(FIXTURE, root.join("missing"));
+        app.adopt(config).unwrap();
+        assert!(app.pending);
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn fallback_status_yields_to_paused_and_clears_with_its_cause() {

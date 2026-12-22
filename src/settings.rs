@@ -43,6 +43,8 @@ struct Editor {
     controls: Vec<Control>,
     font: HFONT,
     close_after_apply: bool,
+    /// Rule fields as last filled in by the editor itself; anything else is a user edit.
+    rule_fields: (isize, String, String),
     /// Settings sent to the resident and not yet answered.
     applying: Option<(Config, bool)>,
 }
@@ -255,6 +257,7 @@ impl Editor {
         self.button("&Apply", APPLY, (548, 484, 92, 30))?;
         self.targets();
         self.rules();
+        self.rule_fields = self.current_rule_fields();
         self.place()?;
         let _ = SetFocus(Some(self.get(DEFAULT_FOLDER)));
         Ok(())
@@ -391,7 +394,14 @@ impl Editor {
             self.rule_keys.push(Rule::Resolution(*resolution));
         }
     }
-    unsafe fn select_rule(&self) {
+    unsafe fn current_rule_fields(&self) -> (isize, String, String) {
+        (
+            self.send(SCOPE, CB_GETCURSEL, 0),
+            self.text(TARGET),
+            self.text(RULE_FOLDER),
+        )
+    }
+    unsafe fn select_rule(&mut self) {
         let index = self.send(RULES, LB_GETCURSEL, 0);
         if index < 0 {
             return;
@@ -416,10 +426,14 @@ impl Editor {
                     );
                 }
             }
+            self.rule_fields = self.current_rule_fields();
         }
     }
     unsafe fn update_rule(&mut self) -> Result<(), String> {
         let path = PathBuf::from(self.text(RULE_FOLDER));
+        if path.as_os_str().is_empty() {
+            return Err("Choose a folder for this override rule".into());
+        }
         new_folder(&path)?;
         if self.send(SCOPE, CB_GETCURSEL, 0) == 0 {
             let target = self.text(TARGET);
@@ -434,12 +448,16 @@ impl Editor {
             self.config.resolutions.insert(resolution, path);
         }
         self.rules();
+        self.rule_fields = self.current_rule_fields();
         self.set_text(STATUS, "Rule staged. Choose Apply or OK to save.");
         Ok(())
     }
     unsafe fn apply(&mut self, close: bool) -> Result<(), String> {
         if self.applying.is_some() {
             return Ok(());
+        }
+        if self.current_rule_fields() != self.rule_fields {
+            self.update_rule()?;
         }
         let mut config = self.config.clone();
         config.folder = self.text(DEFAULT_FOLDER).into();
@@ -490,8 +508,6 @@ impl Editor {
         }
         self.close_after_apply = close;
         self.applying = Some((config, startup));
-        let _ = EnableWindow(self.get(APPLY), false);
-        let _ = EnableWindow(self.get(IDOK.0 as u16), false);
         self.set_text(STATUS, "Applying...");
         Ok(())
     }
@@ -531,6 +547,8 @@ impl Editor {
                         }
                     }
                     self.rules();
+                    self.set_text(RULE_FOLDER, "");
+                    self.rule_fields = self.current_rule_fields();
                     self.set_text(STATUS, "Rule removed. Choose Apply or OK to save.");
                 }
             }
@@ -639,6 +657,7 @@ pub(super) unsafe fn run(owner: HWND, token: u64, hotkey: bool) -> Result<(), St
         controls: Vec::new(),
         font: HFONT::default(),
         close_after_apply: false,
+        rule_fields: Default::default(),
         applying: None,
     });
     let module = GetModuleHandleW(None).map_err(err)?;
@@ -700,8 +719,6 @@ pub(super) unsafe fn run(owner: HWND, token: u64, hotkey: bool) -> Result<(), St
                     if let Some(applied) = editor.applying.take().filter(|_| saved) {
                         (editor.snapshot, editor.startup) = applied;
                     }
-                    let _ = EnableWindow(editor.get(APPLY), true);
-                    let _ = EnableWindow(editor.get(IDOK.0 as u16), true);
                     if text.is_empty() && editor.close_after_apply {
                         let _ = DestroyWindow(hwnd);
                     } else {
