@@ -1,6 +1,6 @@
 # Measured performance
 
-Stillshift 1.0.0 was sampled for 20 minutes after a rotation and opening/closing Settings and the native folder picker, following a 60-second settle. Private memory ranged from **3.73–3.85 MB**, below the 5,000,000-byte target in this capture. It did not meet the 100× memory aspiration: median private memory was 54.7× lower than the DisplayFusion baseline. The executable is **505,344 bytes** (0.505 MB), up 116,224 bytes (29.9%) from the prior 389,120-byte source build.
+Stillshift 1.0.0 was sampled for 20 minutes after a rotation and opening/closing Settings and the native folder picker, following a 60-second settle. Private memory ranged from **3.73–3.85 MB**, below the 5,000,000-byte target in this capture. It did not meet the 100× memory aspiration: median private memory was 54.7× lower than the DisplayFusion baseline. The downloadable GitHub build is about 509 KB. Memory and CPU were measured on a 505,344-byte local build of the same source.
 
 Results depend on the collection, codecs and machine.
 
@@ -13,7 +13,7 @@ MB means 1,000,000 bytes. Ratios divide the unrounded DisplayFusion baseline by 
 | Idle private memory (median) | 3.73 MB | ≈203.88 MB | 54.7× lower |
 | Idle working set (median) | 19.14 MB | ≈198.22 MB | 10.4× lower |
 | Idle CPU | below measurement resolution (no CPU time recorded in 20 minutes) | ≈1.2% of one core | too low to quantify |
-| Executable size | 0.505 MB | ≈13.44 MB (main executable) | 26.6× smaller |
+| Executable size | 0.51 MB | ≈13.44 MB (main executable) | 26.4× smaller |
 | Processes running | 1 | 4 | 3 fewer |
 
 Windows 11 x64, 2026-12-22 UTC, two monitors, the same local collection and an hourly schedule. Ordinary desktop use was permitted and activity was uncontrolled. No build or test ran during Stillshift's capture; DisplayFusion's baseline was measured earlier, at a different time, and included ordinary desktop and development activity. DisplayFusion Pro 9.8 does much more than wallpapers. Its figures combine four original processes; Stillshift's app-only figures exclude the retained DisplayFusion service.
@@ -38,7 +38,7 @@ The original DisplayFusion baseline spans 1,266.008 seconds and 254 complete sna
 
 The retained DisplayFusion service was not changed. It remains additional system cost: Stillshift plus that service had median combined private bytes of 42,127,360 (42.13 MB), a 4.8× reduction against the earlier four-process baseline. The process-count comparison excludes this retained service. Summed working sets can double-count shared pages.
 
-The final measured executable was 505,344 bytes, up 116,224 bytes (29.9%) from the prior 389,120-byte source build. DisplayFusion's original main executable was approximately 13,443,008 bytes; its four executable files totaled approximately 25,661,712 bytes, excluding DLLs and installation assets. The table compares only the main executable.
+The downloadable GitHub executable is 508,928 bytes, up 119,808 bytes (30.8%) from the prior 389,120-byte source build. The exact size can differ slightly between build machines; the local build used for memory and CPU measurements was 505,344 bytes. DisplayFusion's original main executable was approximately 13,443,008 bytes; its four executable files totaled approximately 25,661,712 bytes, excluding DLLs and installation assets. The table compares only the main executable.
 
 Live checks at 100%, 175% and 200% DPI, the light taskbar theme, physical monitor hotplug and real sleep/wake were not performed. Native settings were checked at 150% DPI; geometry tests cover 100–200%, and the icon previews cover both themes at 100%, 150% and 200%.
 

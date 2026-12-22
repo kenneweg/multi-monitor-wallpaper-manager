@@ -15,14 +15,14 @@ Stillshift puts a different wallpaper on each monitor and changes them together 
 
 ## Benchmarks
 
-Stillshift 1.0.0 was sampled for 20 minutes after a rotation and opening/closing Settings and the native folder picker, following a 60-second settle. Private memory ranged from **3.73–3.85 MB**, below the 5,000,000-byte target in this capture. The executable is **505,344 bytes** (0.505 MB), up 116,224 bytes (29.9%) from the prior 389,120-byte source build.
+Stillshift 1.0.0 was sampled for 20 minutes after a rotation and opening/closing Settings and the native folder picker, following a 60-second settle. Private memory ranged from **3.73–3.85 MB**, below the 5,000,000-byte target in this capture. The downloadable GitHub build is about 509 KB. Memory and CPU were measured on a 505,344-byte local build of the same source.
 
 | Metric | Stillshift 1.0.0 | DisplayFusion | Difference |
 |---|---:|---:|---|
 | Idle private memory (median) | 3.73 MB | ≈203.88 MB | 54.7× lower |
 | Idle working set (median) | 19.14 MB | ≈198.22 MB | 10.4× lower |
 | Idle CPU | below measurement resolution (no CPU time recorded in 20 minutes) | ≈1.2% of one core | too low to quantify |
-| Executable size | 0.505 MB | ≈13.44 MB (main executable) | 26.6× smaller |
+| Executable size | 0.51 MB | ≈13.44 MB (main executable) | 26.4× smaller |
 | Processes running | 1 | 4 | 3 fewer |
 
 Windows 11 x64, 2026-12-22 UTC, two monitors, the same local collection and an hourly schedule. Ordinary desktop use was permitted and activity was uncontrolled. No build or test ran during Stillshift's capture; DisplayFusion's baseline was measured earlier, at a different time, and included ordinary desktop and development activity. DisplayFusion Pro 9.8 does much more than wallpapers. Its figures combine four original processes; Stillshift's app-only figures exclude the retained DisplayFusion service. See [exact counters, method and limitations](docs/benchmarks.md).
