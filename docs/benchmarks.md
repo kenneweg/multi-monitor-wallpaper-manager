@@ -1,5 +1,9 @@
 # Measured performance
 
+The results below describe the pre-1.0 build. **Stillshift 1.0.0 has not yet completed its final desktop/memory validation.** Its settings/picker children, rule collections and icon resources require a fresh capture before these baseline numbers can describe it. The release target is under 5,000,000 private bytes after a rotation and after opening/closing both Settings and the folder picker, with a 60-second settle and 20-minute sample. No 100× claim is made.
+
+The current 1.0.0 candidate Windows x64 static-CRT executable is **503,808 bytes**, up **114,688 bytes (29.5%)** from the prior 389,120-byte source build. This is a file-size measurement only; the idle table remains historical until the new capture completes.
+
 The build with the picker fix met the **under 5,000,000 private bytes at idle** target in this capture. It did **not** meet the 100× memory aspiration: app-only private memory was 52.2× lower than the measured DisplayFusion process set. These observations are not guarantees for other collections, codecs or machines.
 
 ## Comparison
@@ -32,7 +36,7 @@ The Stillshift capture ran from 2026-12-22T17:36:41.7663023Z to 2026-12-22T17:56
 
 The protected DisplayFusion service could not be stopped without administrator rights and remains running. It is **not eliminated memory**. Stillshift plus that service had median combined private bytes of 41,279,488 (41.28 MB), a 4.9× reduction versus the original four-process set. The process-count row compares Stillshift alone with the original four-process DisplayFusion set; it excludes the retained service. Summed working sets can double-count shared pages.
 
-The final Stillshift executable is **389,120 bytes** (optimized Windows x64, static CRT). The memory, CPU and rotation captures used the preceding 389,632-byte build; the only later code change is how folder picker failures are reported. DisplayFusion's main executable was **13,443,008 bytes**; all four executable files totaled **25,661,712 bytes**, excluding DLLs and installation assets. The table compares the main executable only.
+The pre-1.0 source executable was **389,120 bytes** (optimized Windows x64, static CRT). The memory, CPU and rotation captures used the preceding 389,632-byte build; the only later code change is how folder picker failures are reported. DisplayFusion's main executable was **13,443,008 bytes**; all four executable files totaled **25,661,712 bytes**, excluding DLLs and installation assets. The table compares the main executable only.
 
 ## Picker memory regression and fix
 

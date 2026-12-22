@@ -10,9 +10,12 @@ use std::{
     sync::atomic::{AtomicU32, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use stillshift::{Bounds, Collection, Config, covers_monitor, scan};
+use stillshift::{Bounds, Collection, Config, Fit, Folders, Resolution, covers_monitor, scan};
+#[path = "settings.rs"]
+mod settings;
 use windows::{
     Win32::{
+        Devices::Display::*,
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*, Imaging::*},
         Storage::FileSystem::*,
@@ -32,6 +35,13 @@ const CLASS: PCWSTR = w!("Stillshift.EventWindow.v1");
 const TRAY: u32 = WM_APP + 1;
 static TASKBAR_MESSAGE: AtomicU32 = AtomicU32::new(0);
 const NEXT: u32 = WM_APP + 2;
+const FOLDER_CHANGED: u32 = WM_APP + 5;
+const SETTINGS: u32 = WM_APP + 3;
+const SETTINGS_DATA: usize = 0x53535331;
+static SETTINGS_REPLY: Mutex<Option<(usize, Vec<u8>)>> = Mutex::new(None);
+const SETTINGS_EVENT: u32 = 1 << 8;
+const APPLY_EVENT: u32 = 1 << 9;
+const THEME_EVENT: u32 = 1 << 10;
 const PICKER_DATA: usize = 0x53535031;
 const MAX_PICKER_REPLY: usize = 131072;
 static PICKER_REPLY: Mutex<Option<Vec<u8>>> = Mutex::new(None);
@@ -86,6 +96,52 @@ fn local_folder(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
+fn normalize_config(config: &mut Config) -> Result<(), String> {
+    let mut aliases = std::collections::BTreeMap::<String, PathBuf>::new();
+    for path in std::iter::once(&mut config.folder)
+        .chain(config.monitors.values_mut())
+        .chain(config.resolutions.values_mut())
+    {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        local_folder(path)?;
+        if let Ok(canonical) = std::fs::canonicalize(&*path) {
+            let canonical = canonical.to_string_lossy();
+            let canonical = PathBuf::from(canonical.strip_prefix(r"\\?\").unwrap_or(&canonical));
+            *path = aliases
+                .entry(file_identity(&canonical))
+                .or_insert(canonical)
+                .clone();
+        }
+    }
+    Ok(())
+}
+fn scan_local(
+    folder: &Path,
+) -> Result<std::collections::BTreeMap<PathBuf, stillshift::Stamp>, String> {
+    local_folder(folder)?;
+    let mut files = scan(folder).map_err(err)?;
+    let mut seen = std::collections::BTreeSet::new();
+    use std::os::windows::fs::MetadataExt;
+    files.retain(|path, _| {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|meta| meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0)
+            && seen.insert(file_identity(path))
+    });
+    Ok(files)
+}
+fn parse_settings_request(bytes: &[u8], token: u64) -> Result<(Config, bool), String> {
+    if bytes.len() < 10
+        || bytes.len() > MAX_PICKER_REPLY
+        || bytes[..8] != token.to_le_bytes()
+        || bytes[8] > 1
+    {
+        return Err("Invalid settings request".into());
+    }
+    let text = std::str::from_utf8(&bytes[9..]).map_err(err)?;
+    Ok((Config::parse(text)?, bytes[8] == 1))
+}
 fn settings_path() -> Result<PathBuf, String> {
     Ok(
         PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is unavailable")?)
@@ -130,7 +186,7 @@ pub fn fatal(text: &str) {
     // Explicit report mode must stay non-interactive, including startup errors.
     let mut args = std::env::args_os();
     while let Some(arg) = args.next() {
-        if arg == "--picker-child" {
+        if arg == "--picker-child" || arg == "--settings-child" {
             return; // The resident reports helper failures; never leave an orphan error dialog.
         }
         if arg == "--report" {
@@ -158,6 +214,17 @@ impl Drop for Change {
             let _ = FindCloseChangeNotification(self.0);
         }
     }
+}
+struct HandleWait(HANDLE);
+impl Drop for HandleWait {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = UnregisterWaitEx(self.0, Some(INVALID_HANDLE_VALUE));
+        }
+    }
+}
+unsafe extern "system" fn folder_changed(context: *mut std::ffi::c_void, _: bool) {
+    let _ = PostMessageW(Some(HWND(context)), FOLDER_CHANGED, WPARAM(0), LPARAM(0));
 }
 struct Watch {
     handles: Vec<Change>,
@@ -195,6 +262,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
     match message {
         WM_COPYDATA if lp.0 != 0 => {
             let data = &*(lp.0 as *const COPYDATASTRUCT);
+            if data.dwData == SETTINGS_DATA
+                && data.cbData as usize <= MAX_PICKER_REPLY
+                && data.cbData >= 10
+                && !data.lpData.is_null()
+            {
+                let bytes =
+                    std::slice::from_raw_parts(data.lpData.cast::<u8>(), data.cbData as usize);
+                if let Ok(mut reply) = SETTINGS_REPLY.lock() {
+                    *reply = Some((wp.0, bytes.to_vec()));
+                    record(APPLY_EVENT);
+                    return LRESULT(1);
+                }
+                return LRESULT(0);
+            }
             if data.dwData == PICKER_DATA
                 && data.cbData as usize <= MAX_PICKER_REPLY
                 && data.cbData >= 9
@@ -208,6 +289,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
                     return LRESULT(1);
                 }
             }
+            LRESULT(0)
+        }
+        FOLDER_CHANGED => {
+            SetTimer(Some(hwnd), RECONCILE_TIMER, 500, None);
+            LRESULT(0)
+        }
+        SETTINGS => {
+            record(SETTINGS_EVENT);
+            LRESULT(0)
+        }
+        WM_SETTINGCHANGE | WM_DPICHANGED => {
+            record(THEME_EVENT);
             LRESULT(0)
         }
         WM_DISPLAYCHANGE => {
@@ -524,6 +617,66 @@ fn startup_enabled() -> bool {
         .is_ok()
     }
 }
+fn resource_icon(id: u16, size: i32) -> Result<HICON, String> {
+    unsafe {
+        LoadImageW(
+            Some(GetModuleHandleW(None).map_err(err)?.into()),
+            PCWSTR(id as usize as *const u16),
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        )
+        .map(|h| HICON(h.0))
+        .map_err(err)
+    }
+}
+unsafe fn set_window_icons(hwnd: HWND, dpi: u32) {
+    for (kind, size) in [(ICON_SMALL, 16), (ICON_BIG, 32)] {
+        if let Ok(icon) = resource_icon(1, size * dpi as i32 / 96) {
+            let previous = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(kind as usize)),
+                Some(LPARAM(icon.0 as isize)),
+            );
+            if previous.0 != 0 {
+                let _ = DestroyIcon(HICON(previous.0 as *mut _));
+            }
+        }
+    }
+}
+fn tray_icon() -> Result<HICON, String> {
+    unsafe {
+        let mut light = 1u32;
+        let mut size = 4u32;
+        let _ = RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+            w!("SystemUsesLightTheme"),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&mut light as *mut u32).cast()),
+            Some(&mut size),
+        );
+        let taskbar = FindWindowW(w!("Shell_TrayWnd"), None).ok();
+        let dpi = taskbar
+            .map(|h| GetDpiForWindow(h))
+            .filter(|dpi| *dpi > 0)
+            .unwrap_or(96);
+        let pixels = ((16 * dpi + 48) / 96) as i32;
+        let pixels = if pixels <= 16 {
+            16
+        } else if pixels <= 20 {
+            20
+        } else if pixels <= 24 {
+            24
+        } else {
+            32
+        };
+        resource_icon(if light != 0 { 2 } else { 3 }, pixels)
+    }
+}
 fn tray(
     hwnd: HWND,
     operation: NOTIFY_ICON_MESSAGE,
@@ -531,13 +684,14 @@ fn tray(
     warning: &str,
 ) -> Result<(), String> {
     unsafe {
+        let icon = tray_icon()?;
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: hwnd,
             uID: 1,
             uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
             uCallbackMessage: TRAY,
-            hIcon: LoadIconW(None, IDI_APPLICATION).map_err(err)?,
+            hIcon: icon,
             ..Default::default()
         };
         for (to, from) in data.szTip.iter_mut().take(127).zip(status.encode_utf16()) {
@@ -550,7 +704,9 @@ fn tray(
                 *to = from;
             }
         }
-        Shell_NotifyIconW(operation, &data).ok().map_err(err)
+        let result = Shell_NotifyIconW(operation, &data).ok().map_err(err);
+        let _ = DestroyIcon(icon);
+        result
     }
 }
 fn menu(hwnd: HWND, config: &Config, status: &str) -> u32 {
@@ -561,6 +717,7 @@ fn menu(hwnd: HWND, config: &Config, status: &str) -> u32 {
         let entries = [
             (0, status.to_string()),
             (1, "Next wallpapers  (Ctrl+Win+R)".into()),
+            (7, "Settings...".into()),
             (2, "Choose local folder...".into()),
             (3, "Pause rotation".into()),
             (4, "Pause for fullscreen apps".into()),
@@ -851,10 +1008,6 @@ unsafe fn choose_folder(owner: Option<HWND>) -> Result<Option<PathBuf>, String> 
     local_folder(&path)?;
     Ok(Some(path))
 }
-unsafe fn monitor_count() -> Result<usize, String> {
-    let _com = Com::new()?;
-    Ok(monitors(&desktop()?)?.len())
-}
 unsafe fn inspect_desktop() -> Result<String, String> {
     let _com = Com::new()?;
     let wall = desktop()?;
@@ -907,6 +1060,7 @@ unsafe fn unusable(paths: &[PathBuf]) -> Result<Vec<Unusable>, String> {
 /// Assign one image per monitor, replacing unusable and refused images in place.
 /// `set` returns the Windows error when it refuses an image, or fails the rotation.
 /// Refused images stay rejected only if the rotation succeeds.
+#[cfg(test)]
 fn assign_wallpapers(
     collection: &mut Collection,
     count: usize,
@@ -966,62 +1120,278 @@ fn assign_wallpapers(
     }
     result
 }
-unsafe fn apply(collection: &mut Collection) -> Result<String, String> {
+fn file_identity(path: &Path) -> String {
+    // FILE_READ_ATTRIBUTES + backup semantics also identifies directories. Sharing
+    // all access avoids interfering with image writers or folder changes.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide(path).as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        )
+    };
+    if let Ok(handle) = handle {
+        let handle = Handle(handle);
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        if unsafe { GetFileInformationByHandle(handle.0, &mut info) }.is_ok() {
+            return format!(
+                "{}:{}:{}",
+                info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow
+            );
+        }
+    }
+    path.to_string_lossy().to_lowercase()
+}
+
+fn resolution(rect: RECT) -> Resolution {
+    Resolution {
+        width: (rect.right - rect.left) as u32,
+        height: (rect.bottom - rect.top) as u32,
+    }
+}
+unsafe fn friendly_monitor(id: &str) -> String {
+    // Prefer the EDID/display-config name rather than the generic PnP label.
+    let (mut path_count, mut mode_count) = (0, 0);
+    if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count).is_ok()
+    {
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        if QueryDisplayConfig(
+            QDC_ONLY_ACTIVE_PATHS,
+            &mut path_count,
+            paths.as_mut_ptr(),
+            &mut mode_count,
+            modes.as_mut_ptr(),
+            None,
+        )
+        .is_ok()
+        {
+            for path in paths.iter().take(path_count as usize) {
+                let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+                    header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                        size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                        adapterId: path.targetInfo.adapterId,
+                        id: path.targetInfo.id,
+                    },
+                    ..Default::default()
+                };
+                if DisplayConfigGetDeviceInfo(&mut name.header) == 0 {
+                    let device = String::from_utf16_lossy(
+                        &name.monitorDevicePath[..name
+                            .monitorDevicePath
+                            .iter()
+                            .position(|c| *c == 0)
+                            .unwrap_or(name.monitorDevicePath.len())],
+                    );
+                    let friendly = String::from_utf16_lossy(
+                        &name.monitorFriendlyDeviceName[..name
+                            .monitorFriendlyDeviceName
+                            .iter()
+                            .position(|c| *c == 0)
+                            .unwrap_or(name.monitorFriendlyDeviceName.len())],
+                    );
+                    if device.eq_ignore_ascii_case(id) && !friendly.is_empty() {
+                        return friendly;
+                    }
+                }
+            }
+        }
+    }
+    let mut adapter = DISPLAY_DEVICEW {
+        cb: size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    let mut a = 0;
+    while EnumDisplayDevicesW(None, a, &mut adapter, 0).as_bool() {
+        let mut display = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        let mut d = 0;
+        while EnumDisplayDevicesW(
+            PCWSTR(adapter.DeviceName.as_ptr()),
+            d,
+            &mut display,
+            EDD_GET_DEVICE_INTERFACE_NAME,
+        )
+        .as_bool()
+        {
+            let device_id = String::from_utf16_lossy(
+                &display.DeviceID[..display
+                    .DeviceID
+                    .iter()
+                    .position(|c| *c == 0)
+                    .unwrap_or(display.DeviceID.len())],
+            );
+            if device_id.eq_ignore_ascii_case(id) {
+                return String::from_utf16_lossy(
+                    &display.DeviceString[..display
+                        .DeviceString
+                        .iter()
+                        .position(|c| *c == 0)
+                        .unwrap_or(display.DeviceString.len())],
+                );
+            }
+            d += 1;
+        }
+        a += 1;
+    }
+    "Monitor".into()
+}
+type RejectedImages = Vec<(PathBuf, PathBuf, bool)>;
+struct RulePlan {
+    folders: Vec<PathBuf>,
+    images: Vec<PathBuf>,
+    fallbacks: usize,
+}
+unsafe fn plan_rule_images(
+    config: &Config,
+    folders: &mut Folders,
+    targets: &[(String, Resolution)],
+    shown: &[PathBuf],
+    rejected: &mut RejectedImages,
+) -> Result<RulePlan, String> {
+    loop {
+        let resolved: Vec<_> = targets
+            .iter()
+            .map(|(id, resolution)| folders.resolve(config, id, *resolution))
+            .collect();
+        let fallbacks = resolved.iter().filter(|(_, fallback)| *fallback).count();
+        let rules: Vec<_> = resolved.into_iter().map(|(path, _)| path).collect();
+        let mut plan = folders.plan_reserved(&rules, shown, file_identity)?;
+        let bad = match unusable(&plan[shown.len()..]) {
+            Ok(bad) => bad,
+            Err(e) => {
+                folders.return_plan(&rules[shown.len()..], plan.split_off(shown.len()));
+                return Err(e);
+            }
+        };
+        if bad.is_empty() {
+            return Ok(RulePlan {
+                folders: rules,
+                images: plan,
+                fallbacks,
+            });
+        }
+        for image in bad {
+            for (folder, bag) in &mut folders.bags {
+                if bag.files_contains(&image.path) {
+                    bag.reject(&image.path);
+                    rejected.push((folder.clone(), image.path.clone(), !image.transient));
+                }
+            }
+        }
+        folders.return_plan(&rules[shown.len()..], plan.split_off(shown.len()));
+        // Empty/corrupt overrides now resolve to default on the next pass.
+    }
+}
+unsafe fn apply_rules(config: &Config, folders: &mut Folders) -> Result<(String, usize), String> {
     let cpu_start = process_cpu_ticks()?;
+    let started = Instant::now();
     let _com = Com::new()?;
     let wall = desktop()?;
     let monitors = monitors(&wall)?;
     if monitors.is_empty() {
         return Err("No attached monitors; waiting for display change".into());
     }
-    let mut start = None;
-    let mut times = Vec::new();
-    assign_wallpapers(
-        collection,
-        monitors.len(),
-        |paths| unusable(paths),
-        |index, path| {
-            if start.is_none() {
-                wall.SetPosition(DWPOS_FILL).map_err(err)?;
+    let targets: Vec<_> = monitors
+        .iter()
+        .map(|(id, rect)| (id.path().to_string_lossy().to_string(), resolution(*rect)))
+        .collect();
+    let mut rejected = Vec::new();
+    let result = (|| {
+        let mut applied = 0;
+        let mut shown: Vec<PathBuf> = Vec::new();
+        let mut times = Vec::new();
+        let mut refusals = 0;
+        let mut fallback = 0;
+        loop {
+            let RulePlan {
+                folders: rules,
+                images: mut plan,
+                fallbacks,
+            } = plan_rule_images(config, folders, &targets, &shown, &mut rejected)?;
+            fallback = fallback.max(fallbacks);
+            if let Err(e) = wall.SetPosition(match config.fit {
+                Fit::Fill => DWPOS_FILL,
+                Fit::Fit => DWPOS_FIT,
+                Fit::Stretch => DWPOS_STRETCH,
+                Fit::Center => DWPOS_CENTER,
+            }) {
+                folders.return_plan(&rules[applied..], plan.split_off(applied));
+                return Err(err(e));
             }
-            let start = start.get_or_insert_with(Instant::now);
-            let id = monitors[index].0.id();
-            if let Err(e) = wall.SetWallpaper(id, PCWSTR(wide(path).as_ptr())) {
-                // Blame the image only while its monitor is still attached.
-                return if attached_rect(&wall, id).is_some() {
-                    Ok(Some(err(e)))
-                } else {
-                    Err(err(e))
-                };
+            let mut retry = false;
+            while applied < monitors.len() {
+                let id = monitors[applied].0.id();
+                if let Err(e) = wall.SetWallpaper(id, PCWSTR(wide(&plan[applied]).as_ptr())) {
+                    if attached_rect(&wall, id).is_none() {
+                        folders.return_plan(&rules[applied..], plan.split_off(applied));
+                        return Err(err(e));
+                    }
+                    let folder = &rules[applied];
+                    folders.bags.get_mut(folder).unwrap().reject(&plan[applied]);
+                    rejected.push((folder.clone(), plan[applied].clone(), true));
+                    folders.return_plan(&rules[applied..], plan.split_off(applied));
+                    refusals += 1;
+                    if refusals >= monitors.len() + 3 {
+                        return Err("Windows refused too many images; Next retries".into());
+                    }
+                    retry = true;
+                    break;
+                }
+                shown.push(plan[applied].clone());
+                times.push(started.elapsed().as_micros().to_string());
+                applied += 1;
             }
-            times.push(start.elapsed().as_micros().to_string());
-            Ok(None)
-        },
-    )?;
-    let mut memory = PROCESS_MEMORY_COUNTERS_EX {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-        ..Default::default()
-    };
-    K32GetProcessMemoryInfo(
-        GetCurrentProcess(),
-        (&mut memory as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
-        size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
-    )
-    .ok()
-    .map_err(err)?;
-    Ok(format!(
-        "applied:{};call_completion_us={};operation_cpu_us={};process_peak_commit={};process_peak_ws={}",
-        monitors.len(),
-        times.join(","),
-        (process_cpu_ticks()? - cpu_start) / 10,
-        memory.PeakPagefileUsage,
-        memory.PeakWorkingSetSize
-    ))
+            if !retry {
+                break;
+            }
+        }
+        let mut memory = PROCESS_MEMORY_COUNTERS_EX {
+            cb: size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        K32GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            (&mut memory as *mut PROCESS_MEMORY_COUNTERS_EX).cast(),
+            size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        )
+        .ok()
+        .map_err(err)?;
+        Ok((
+            format!(
+                "applied:{};call_completion_us={};operation_cpu_us={};process_peak_commit={};process_peak_ws={}",
+                monitors.len(),
+                times.join(","),
+                (process_cpu_ticks()? - cpu_start) / 10,
+                memory.PeakPagefileUsage,
+                memory.PeakWorkingSetSize
+            ),
+            fallback,
+        ))
+    })();
+    for (folder, path, permanent) in rejected {
+        if result.is_err() || !permanent {
+            if let Some(bag) = folders.bags.get_mut(&folder) {
+                bag.release(&path);
+            }
+        }
+    }
+    result
 }
 
 struct App {
     config: Config,
-    collection: Collection,
+    folders: Folders,
+    fallback_count: usize,
+    settings: Option<Picker>,
+    folder_waits: Vec<HandleWait>,
     watch: Watch,
     hwnd: HWND,
     hooks: Hooks,
@@ -1037,7 +1407,10 @@ impl App {
     fn new(config: Config, hwnd: HWND) -> Self {
         Self {
             config,
-            collection: Collection::new(seed()),
+            folders: Folders::default(),
+            fallback_count: 0,
+            settings: None,
+            folder_waits: Vec::new(),
             watch: Watch {
                 handles: Vec::new(),
             },
@@ -1053,11 +1426,16 @@ impl App {
         }
     }
     fn status(&self) -> String {
-        let images = self.collection.available();
+        let images: usize = self.folders.bags.values().map(Collection::available).sum();
         if self.folder_unavailable || self.config.folder.as_os_str().is_empty() {
             "Stillshift — folder unavailable; choose a local folder".into()
         } else if let Some(error) = &self.error {
             format!("Stillshift — {error}")
+        } else if self.fallback_count > 0 {
+            format!(
+                "Stillshift — {} monitor(s) using default; override unavailable or empty",
+                self.fallback_count
+            )
         } else if self.config.paused {
             "Stillshift — paused".into()
         } else if self.pending {
@@ -1110,12 +1488,51 @@ impl App {
         self.rotate(true)
     }
     fn refresh(&mut self) {
-        let files = local_folder(&self.config.folder).and_then(|_| {
-            self.watch = Watch::new(&self.config.folder);
-            scan(&self.config.folder).map_err(err)
-        });
-        self.folder_unavailable = files.is_err();
-        self.collection.reconcile(files.unwrap_or_default());
+        if let Err(e) = normalize_config(&mut self.config) {
+            self.error = Some(e);
+        }
+        let mut folders: Vec<_> = self.config.folders().cloned().collect();
+        folders.sort();
+        folders.dedup();
+        self.folders.bags.retain(|path, _| folders.contains(path));
+        self.folder_waits.clear();
+        self.watch.handles.clear();
+        self.folder_unavailable = false;
+        for folder in folders {
+            let files = scan_local(&folder);
+            if folder == self.config.folder {
+                self.folder_unavailable = files.is_err();
+            }
+            self.folders
+                .bags
+                .entry(folder.clone())
+                .or_insert_with(|| Collection::new(seed()))
+                .reconcile(files.unwrap_or_default());
+            self.watch.handles.extend(Watch::new(&folder).handles);
+        }
+        // MsgWaitForMultipleObjectsEx accepts at most 63 handles including helpers.
+        // A larger set uses registered thread-pool waits, delivered as window messages.
+        self.rebuild_waits();
+    }
+    fn rebuild_waits(&mut self) {
+        self.folder_waits.clear();
+        for change in self.watch.handles.iter().skip(60) {
+            let mut wait = HANDLE::default();
+            if unsafe {
+                RegisterWaitForSingleObject(
+                    &mut wait,
+                    change.0,
+                    Some(folder_changed),
+                    Some(self.hwnd.0),
+                    INFINITE,
+                    WT_EXECUTEONLYONCE,
+                )
+            }
+            .is_ok()
+            {
+                self.folder_waits.push(HandleWait(wait));
+            }
+        }
     }
     fn timer(&self) -> Result<(), String> {
         unsafe {
@@ -1164,18 +1581,31 @@ impl App {
         self.hooks = Hooks::default();
         let started = Instant::now();
         self.refresh();
-        let diagnostic = unsafe { apply(&mut self.collection) }?;
+        let (diagnostic, fallback) = unsafe { apply_rules(&self.config, &mut self.folders) }?;
+        self.fallback_count = fallback;
         self.last_change_ms = Some(started.elapsed().as_millis());
         Ok(diagnostic)
     }
     fn configure(&mut self, change: impl FnOnce(&mut Config)) -> Result<(), String> {
         let mut config = self.config.clone();
         change(&mut config);
+        normalize_config(&mut config)?;
         save(&config)?;
         self.config = config;
         Ok(())
     }
     fn handle(&mut self, mut events: u32) {
+        if events & SETTINGS_EVENT != 0 {
+            if let Err(e) = self.open_settings() {
+                notify(&e);
+            }
+        }
+        if events & APPLY_EVENT != 0 {
+            self.apply_settings();
+        }
+        if events & THEME_EVENT != 0 {
+            self.show("");
+        }
         if events & TASKBAR_EVENT != 0 {
             self.add_icon();
         }
@@ -1220,6 +1650,7 @@ impl App {
     fn command(&mut self, id: u32) -> Result<bool, String> {
         match id {
             1 => self.next()?,
+            7 => self.open_settings()?,
             2 => {
                 if self.picker.is_none() {
                     self.picker = Some(Picker::start(self.hwnd)?);
@@ -1257,6 +1688,110 @@ impl App {
         }
         Ok(true)
     }
+    fn open_settings(&mut self) -> Result<(), String> {
+        if let Some(child) = &mut self.settings {
+            if child.child.try_wait().map_err(err)?.is_some() {
+                self.settings.take();
+            }
+        }
+        if let Some(child) = &self.settings {
+            unsafe {
+                let Ok(window) = FindWindowW(w!("Stillshift.Settings.v1"), None) else {
+                    return Ok(());
+                };
+                let mut pid = 0;
+                GetWindowThreadProcessId(window, Some(&mut pid));
+                if pid == child.child.id() {
+                    let _ = SetForegroundWindow(window);
+                }
+            }
+        } else {
+            let token = seed();
+            let child = Command::new(std::env::current_exe().map_err(err)?)
+                .arg("--settings-child")
+                .arg((self.hwnd.0 as usize).to_string())
+                .arg(token.to_string())
+                .arg(if self.hotkey { "1" } else { "0" })
+                .spawn()
+                .map_err(err)?;
+            unsafe {
+                let _ = AllowSetForegroundWindow(child.id());
+            }
+            self.settings = Some(Picker { child, token });
+        }
+        Ok(())
+    }
+    fn apply_settings(&mut self) {
+        let request = SETTINGS_REPLY.lock().ok().and_then(|mut r| r.take());
+        let Some((window, bytes)) = request else {
+            return;
+        };
+        let Some(child) = &self.settings else {
+            return;
+        };
+        let token = child.token;
+        let window = HWND(window as *mut _);
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(window, Some(&mut pid));
+        }
+        if pid != child.child.id() || bytes[..8] != child.token.to_le_bytes() {
+            return;
+        }
+        let result = (|| {
+            let (mut config, enabled) = parse_settings_request(&bytes, token)?;
+            normalize_config(&mut config)?;
+            let old_startup = startup_enabled();
+            startup(enabled)?;
+            if let Err(e) = save(&config) {
+                let _ = startup(old_startup);
+                return Err(e);
+            }
+            self.config = config;
+            if !self.config.fullscreen_pause || self.config.paused {
+                self.hooks = Hooks::default();
+            }
+            self.refresh();
+            // Applying a fit explicitly also updates the existing desktop while paused.
+            let fit = (|| unsafe {
+                let _com = Com::new()?;
+                desktop()?
+                    .SetPosition(match self.config.fit {
+                        Fit::Fill => DWPOS_FILL,
+                        Fit::Fit => DWPOS_FIT,
+                        Fit::Stretch => DWPOS_STRETCH,
+                        Fit::Center => DWPOS_CENTER,
+                    })
+                    .map_err(err)
+            })();
+            if let Err(e) = fit {
+                self.error = Some(e.clone());
+                self.show("");
+                return Err(format!("Settings saved; picture fit could not apply: {e}"));
+            }
+            let _ = self.rotate(false);
+            Ok::<_, String>(())
+        })();
+        unsafe {
+            // Same-process temporary sender: the dialog copies this text before returning.
+            let text = wide(result.as_ref().err().map(String::as_str).unwrap_or(""));
+            let packet = COPYDATASTRUCT {
+                dwData: SETTINGS_DATA,
+                cbData: (text.len() * 2) as u32,
+                lpData: text.as_ptr().cast_mut().cast(),
+            };
+            let mut ignored = 0;
+            SendMessageTimeoutW(
+                window,
+                WM_COPYDATA,
+                WPARAM(0),
+                LPARAM((&packet as *const COPYDATASTRUCT) as isize),
+                SMTO_ABORTIFHUNG,
+                2000,
+                Some(&mut ignored),
+            );
+        }
+    }
     fn finish_picker(&mut self, report: impl FnOnce(&str)) {
         if let Err(e) = self.accept_picker() {
             report(&e);
@@ -1278,7 +1813,6 @@ impl App {
                 return Err("Selected folder is unavailable".into());
             }
             self.configure(|config| config.folder = folder)?;
-            self.collection = Collection::new(seed());
             self.refresh();
             self.rotate(false)?;
         }
@@ -1293,11 +1827,62 @@ fn seed() -> u64 {
         ^ std::process::id() as u64
 }
 
+unsafe fn self_check() -> Result<String, String> {
+    if !AreDpiAwarenessContextsEqual(
+        GetThreadDpiAwarenessContext(),
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    )
+    .as_bool()
+    {
+        return Err("Per-monitor-v2 DPI awareness is unavailable".into());
+    }
+    for (id, sizes) in [
+        (1, &[16, 20, 24, 32, 40, 48, 64, 128, 256][..]),
+        (2, &[16, 20, 24, 32][..]),
+        (3, &[16, 20, 24, 32][..]),
+    ] {
+        for size in sizes {
+            let icon = resource_icon(id, *size)?;
+            let mut info = ICONINFO::default();
+            let result = GetIconInfo(icon, &mut info).map_err(err);
+            let mut bitmap = BITMAP::default();
+            let pixels = GetObjectW(
+                info.hbmColor.into(),
+                size_of::<BITMAP>() as i32,
+                Some((&mut bitmap as *mut BITMAP).cast()),
+            );
+            let _ = DeleteObject(info.hbmColor.into());
+            let _ = DeleteObject(info.hbmMask.into());
+            let _ = DestroyIcon(icon);
+            result?;
+            if pixels == 0 || bitmap.bmWidth != *size || bitmap.bmHeight != *size {
+                return Err("Icon resource dimensions are incorrect".into());
+            }
+        }
+    }
+    Ok(format!(
+        "version={}\nicons=17\ndpi=per-monitor-v2\n",
+        env!("CARGO_PKG_VERSION")
+    ))
+}
+
 pub fn run() -> Result<(), String> {
     unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2).map_err(err)?;
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "--settings-child") {
+        if args.len() != 4 {
+            return Err("Invalid settings child launch".into());
+        }
+        return unsafe {
+            settings::run(
+                HWND(args[1].parse::<usize>().map_err(err)? as *mut _),
+                args[2].parse::<u64>().map_err(err)?,
+                args[3] == "1",
+            )
+        };
+    }
     if args.first().is_some_and(|arg| arg == "--picker-child") {
         if args.len() != 3 {
             return Err("Invalid folder picker launch".into());
@@ -1312,6 +1897,7 @@ pub fn run() -> Result<(), String> {
     let mut startup_option = None;
     let mut dry_run = false;
     let mut inspect = false;
+    let mut check = false;
     let mut exit = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -1322,12 +1908,28 @@ pub fn run() -> Result<(), String> {
             "--report" => report = Some(PathBuf::from(iter.next().ok_or("Missing report path")?)),
             "--dry-run" => dry_run = true,
             "--inspect" => inspect = true,
+            "--self-check" => check = true,
             "--exit" => exit = true,
-            _ => return Err("Usage: stillshift [--folder PATH] [--interval-minutes 1..10080] [--startup on|off] [--dry-run | --inspect] [--report FILE] [--exit]".into()),
+            _ => return Err("Usage: stillshift [--folder PATH] [--interval-minutes 1..10080] [--startup on|off] [--dry-run | --inspect | --self-check] [--report FILE] [--exit]".into()),
         }
     }
-    if report.is_some() && !(dry_run || inspect) {
-        return Err("--report requires --dry-run or --inspect".into());
+    if report.is_some() && !(dry_run || inspect || check) {
+        return Err("--report requires --dry-run, --inspect or --self-check".into());
+    }
+    if u8::from(dry_run) + u8::from(inspect) + u8::from(check) > 1 {
+        return Err("Choose one diagnostic mode".into());
+    }
+    if check {
+        if exit || folder.is_some() || minutes.is_some() || startup_option.is_some() {
+            return Err("Self-check cannot configure the app".into());
+        }
+        let text = unsafe { self_check() }?;
+        if let Some(path) = report {
+            std::fs::write(path, text).map_err(err)?;
+        } else {
+            return Err("Self-check requires --report FILE".into());
+        }
+        return Ok(());
     }
     if exit {
         if dry_run || inspect || folder.is_some() || minutes.is_some() || startup_option.is_some() {
@@ -1357,26 +1959,42 @@ pub fn run() -> Result<(), String> {
         config.minutes = n;
     }
     if dry_run {
-        local_folder(&config.folder)?;
-        let files = scan(&config.folder).map_err(err)?;
-        let paths: Vec<_> = files.keys().cloned().collect();
-        let bad = unsafe { unusable(&paths) }?;
-        let mut bag = Collection::new(seed());
-        bag.reconcile(files);
-        for image in &bad {
-            bag.reject(&image.path);
+        normalize_config(&mut config)?;
+        let mut folders = Folders::default();
+        let mut rejected = Vec::new();
+        let unique: std::collections::BTreeSet<_> = config.folders().cloned().collect();
+        for folder in unique {
+            let mut bag = Collection::new(seed());
+            let files = scan_local(&folder).unwrap_or_default();
+            let paths: Vec<_> = files.keys().cloned().collect();
+            bag.reconcile(files);
+            for image in unsafe { unusable(&paths) }? {
+                bag.reject(&image.path);
+                rejected.push((folder.clone(), image.path, !image.transient));
+            }
+            folders.bags.insert(folder, bag);
         }
-        let count = unsafe { monitor_count() }?;
-        let plan = bag.assign(count)?;
+        let targets = unsafe {
+            let _com = Com::new()?;
+            monitors(&desktop()?)?
+                .into_iter()
+                .map(|(id, rect)| (id.path().to_string_lossy().to_string(), resolution(rect)))
+                .collect::<Vec<_>>()
+        };
+        let plan =
+            unsafe { plan_rule_images(&config, &mut folders, &targets, &[], &mut rejected) }?;
+        let images: usize = folders.bags.values().map(Collection::total).sum();
+        let valid: usize = folders.bags.values().map(Collection::available).sum();
         let text = format!(
-            "Dry run: no desktop, settings or startup changes\nimages={}\nmonitors={}\nvalid={}\n{}plan={}\n",
-            bag.total(),
-            count,
-            bag.available(),
-            bad.iter()
-                .map(|image| format!("rejected={}\n", image.path.display()))
+            "Dry run: no desktop, settings or startup changes\nimages={images}\nmonitors={}\nvalid={valid}\nfallbacks={}\n{}plan={}\n",
+            targets.len(),
+            plan.fallbacks,
+            rejected
+                .iter()
+                .map(|(_, path, _)| format!("rejected={}\n", path.display()))
                 .collect::<String>(),
-            plan.iter()
+            plan.images
+                .iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
                 .join("\n")
@@ -1393,7 +2011,18 @@ pub fn run() -> Result<(), String> {
         unsafe { CreateMutexW(None, false, w!("Local\\Stillshift.Instance.v1")).map_err(err)? };
     let _instance = Handle(instance);
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-        return Err("Stillshift is already running. Use its tray menu.".into());
+        if args.is_empty() {
+            unsafe {
+                let hwnd = FindWindowW(CLASS, None)
+                    .map_err(|_| "Stillshift is starting; try again shortly")?;
+                let mut pid = 0;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                let _ = AllowSetForegroundWindow(pid);
+                PostMessageW(Some(hwnd), SETTINGS, WPARAM(0), LPARAM(0)).map_err(err)?;
+            }
+            return Ok(());
+        }
+        return Err("Stillshift is already running. Use Settings from its tray menu.".into());
     }
     if !config.folder.as_os_str().is_empty() {
         local_folder(&config.folder)?;
@@ -1404,6 +2033,7 @@ pub fn run() -> Result<(), String> {
     if let Some(enabled) = startup_option {
         startup(enabled)?;
     }
+    normalize_config(&mut config)?;
     unsafe { run_loop(config) }
 }
 
@@ -1438,6 +2068,7 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
         Ordering::Relaxed,
     );
     let mut app = App::new(config, hwnd);
+    app.refresh();
     app.register_hotkey();
     app.add_icon();
     if app.config.folder.as_os_str().is_empty() {
@@ -1479,9 +2110,13 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
             }
             continue;
         }
-        let mut handles: Vec<HANDLE> = app.watch.handles.iter().map(|h| h.0).collect();
+        let mut handles: Vec<HANDLE> = app.watch.handles.iter().take(60).map(|h| h.0).collect();
+        let folder_handles = handles.len();
         if let Some(picker) = &app.picker {
             handles.push(picker.handle());
+        }
+        if let Some(settings) = &app.settings {
+            handles.push(settings.handle());
         }
         let wait =
             MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -1489,8 +2124,10 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
             return Err(err(windows::core::Error::from_thread()));
         }
         let index = wait.0 as usize;
-        if index < app.watch.handles.len() {
+        if index < folder_handles {
+            // Rebuild watches after debounce; rearm now to avoid a busy wait.
             if FindNextChangeNotification(app.watch.handles[index].0).is_err() {
+                app.folder_waits.clear();
                 app.watch.handles.clear();
             }
             SetTimer(
@@ -1499,8 +2136,16 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
                 if app.topology_pending { 1500 } else { 500 },
                 None,
             );
-        } else if app.picker.is_some() && index == app.watch.handles.len() {
+        } else if index == folder_handles && app.picker.is_some() {
             app.finish_picker(notify);
+        } else if index == folder_handles + usize::from(app.picker.is_some())
+            && app.settings.is_some()
+        {
+            if let Some(mut settings) = app.settings.take() {
+                if !settings.child.wait().map_err(err)?.success() {
+                    notify("Settings could not open. Check your preferences file and try again.");
+                }
+            }
         }
     }
     let _ = tray(hwnd, NIM_DELETE, "", "");
@@ -1512,6 +2157,114 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn corrupt_override_preflight_falls_back_to_valid_default_without_writing_wallpaper() {
+        let root = std::env::temp_dir().join(format!("stillshift-fallback-{}", seed()));
+        let default = root.join("Default");
+        let invalid = root.join("Invalid");
+        std::fs::create_dir_all(&default).unwrap();
+        std::fs::create_dir_all(&invalid).unwrap();
+        let mut bmp = vec![0u8; 58];
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&58u32.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&1i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&1i32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp[54] = 255;
+        std::fs::write(default.join("good.bmp"), bmp).unwrap();
+        std::fs::write(invalid.join("bad.png"), b"corrupt").unwrap();
+        let mut config = Config {
+            folder: default.clone(),
+            ..Config::default()
+        };
+        config
+            .monitors
+            .insert("fixture-monitor".into(), invalid.clone());
+        let mut folders = Folders::default();
+        for path in [&default, &invalid] {
+            let mut bag = Collection::new(1);
+            bag.reconcile(scan_local(path).unwrap());
+            folders.bags.insert(path.clone(), bag);
+        }
+        let mut rejected = Vec::new();
+        let plan = unsafe {
+            plan_rule_images(
+                &config,
+                &mut folders,
+                &[(
+                    "fixture-monitor".into(),
+                    Resolution {
+                        width: 3840,
+                        height: 2160,
+                    },
+                )],
+                &[],
+                &mut rejected,
+            )
+        }
+        .unwrap();
+        assert_eq!(plan.fallbacks, 1);
+        assert_eq!(plan.folders, vec![default.clone()]);
+        assert_eq!(plan.images, vec![default.join("good.bmp")]);
+        assert_eq!(folders.bags[&invalid].available(), 0);
+        assert_eq!(rejected.len(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn settings_requests_validate_token_boolean_and_compatible_config() {
+        let config = Config {
+            folder: "C:\\Wallpapers".into(),
+            fit: Fit::Center,
+            ..Config::default()
+        };
+        let token = 345u64;
+        let mut bytes = token.to_le_bytes().to_vec();
+        bytes.push(1);
+        bytes.extend(config.encode().unwrap().bytes());
+        assert_eq!(
+            parse_settings_request(&bytes, token).unwrap(),
+            (config, true)
+        );
+        assert!(parse_settings_request(&bytes, token + 1).is_err());
+        bytes[8] = 2;
+        assert!(parse_settings_request(&bytes, token).is_err());
+        assert!(parse_settings_request(&[], token).is_err());
+    }
+    #[test]
+    fn hard_links_share_identity_and_folder_spelling_shares_one_bag() {
+        let root = std::env::temp_dir().join(format!("stillshift-identity-{}", seed()));
+        let folder = root.join("Pictures");
+        std::fs::create_dir_all(&folder).unwrap();
+        let first = folder.join("first.jpg");
+        let second = folder.join("second.jpg");
+        std::fs::write(&first, b"fixture").unwrap();
+        std::fs::hard_link(&first, &second).unwrap();
+        assert_eq!(file_identity(&first), file_identity(&second));
+        assert_eq!(scan_local(&folder).unwrap().len(), 1);
+        let mut config = Config {
+            folder: folder.clone(),
+            ..Config::default()
+        };
+        config.resolutions.insert(
+            Resolution {
+                width: 1920,
+                height: 1080,
+            },
+            root.join("PICTURES"),
+        );
+        normalize_config(&mut config).unwrap();
+        assert_eq!(
+            config.folder,
+            config.resolutions[&Resolution {
+                width: 1920,
+                height: 1080
+            }]
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn picker_messages_round_trip_unicode_cancel_and_failure() {
         let token = 42;
@@ -1547,7 +2300,12 @@ mod tests {
     fn picker_failures_are_reported_without_changing_settings_or_status() {
         let token = 7;
         let finish = |app: &mut App, reply: Option<PickerResult>| {
-            let child = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+            use std::os::windows::process::CommandExt;
+            let child = Command::new("cmd")
+                .args(["/c", "exit"])
+                .creation_flags(0x08000000)
+                .spawn()
+                .unwrap();
             app.picker = Some(Picker { child, token });
             if let Some(reply) = reply {
                 let data = encode_picker_reply(token, reply);
