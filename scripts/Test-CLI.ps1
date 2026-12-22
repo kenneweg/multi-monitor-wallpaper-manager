@@ -17,8 +17,6 @@ try {
     if (!$badFlag.StartsWith('error=')) { throw 'Malformed-flag error report missing' }
     $badInterval = Invoke-Report -Arguments @('--interval-minutes','0') -Report (Join-Path $scratch 'bad-interval.txt') -ExpectedCode 1
     if (!$badInterval.StartsWith('error=')) { throw 'Malformed-interval error report missing' }
-    $full = Invoke-Report -Arguments @('--check-fullscreen') -Report (Join-Path $scratch 'fullscreen.txt') -ExpectedCode 0
-    if ($full -notmatch '(?m)^notification_state=(\d+|unavailable)\r?$' -or $full -notmatch '(?m)^fullscreen=(true|false)\r?$') { throw 'Fullscreen diagnostic protocol invalid' }
     'CLI reports and error exits verified without desktop interaction.'
 } finally {
     Remove-Item -LiteralPath $scratch -Recurse -Force

@@ -22,7 +22,7 @@ The sampler reads `Win32_PerfRawData_PerfProc_Process`. CPU seconds are the cumu
 
 Five-second snapshots miss short allocation peaks and cannot measure a short rotation. `Measure-Rotation.ps1` explicitly requests visible changes and records the app's elapsed rotation and per-monitor call-completion timestamps. The process CPU delta covers preflight and Shell calls up to the reporting point, before final COM cleanup. The memory counters are **process lifetime** peak commit/working set, not isolated per-rotation peaks. API completion times do not establish when DWM presented pixels. No visible-synchronization guarantee is claimed.
 
-Reports belong outside the repository and may contain local paths. The optional context-switch counter mode is expensive and disabled by default. Context switches do not measure timer wakeups.
+Reports belong outside the repository and may contain local paths.
 
 ## DisplayFusion baseline
 
@@ -45,7 +45,7 @@ The first installed build was sampled for 1,200.268 sampler seconds (1,198.775 p
 
 Stillshift private bytes ranged from 2,719,744 to 2,822,144. There was no observed CPU-time increment at the counter's resolution. The under-5-MB target was met in this paused state; no CPU speedup ratio is inferred from zero increments. A normal-state comparison after rotation and opening the folder picker is still pending safe desktop verification.
 
-The current optimized x64 build is **308,736 bytes**. An earlier installed build completed a two-monitor rotation in 57 ms, with per-monitor API calls completing 1,839 and 3,719 microseconds after the first call began. Those are preliminary operation measurements, not final-build presentation timings. No visual skew or general rotation-speedup ratio is claimed.
+The current optimized x64 build is **305,664 bytes**. An earlier installed build completed a two-monitor rotation in 57 ms, with per-monitor API calls completing 1,839 and 3,719 microseconds after the first call began. Those are preliminary operation measurements, not final-build presentation timings. No visual skew or general rotation-speedup ratio is claimed.
 
 Read-only fullscreen testing found Windows returning `QUNS_ACCEPTS_NOTIFICATIONS` while a fullscreen application was visible but unfocused. The final policy's additional all-monitor window inspection correctly reported fullscreen in that situation. No focus was moved to obtain a foreground-game sample, so that specific case remains unmeasured.
 

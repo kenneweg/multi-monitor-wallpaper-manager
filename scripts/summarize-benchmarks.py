@@ -19,6 +19,8 @@ def spread(values):
                 p95=values[max(0, math.ceil(len(values) * .95) - 1)], max=values[-1])
 
 def summarize(records):
+    if not records:
+        return None
     cpu = []
     for a, b in zip(records, records[1:]):
         dt = (int(b['CounterTimestamp']) - int(a['CounterTimestamp'])) / 1e7
@@ -50,6 +52,8 @@ for seq in sorted(by_sequence):
                CounterTimestamp=group[0]['CounterTimestamp'],
                ElapsedSeconds=group[0]['ElapsedSeconds'])
     aggregate.append(row)
+if not aggregate:
+    print('No complete snapshots: no sample contains every observed process identity', file=sys.stderr)
 result = dict(firstUtc=rows[0]['Utc'], lastUtc=rows[-1]['Utc'],
               processIdentities=list(by_process),
               perProcess={name: summarize(group) for name, group in by_process.items()},

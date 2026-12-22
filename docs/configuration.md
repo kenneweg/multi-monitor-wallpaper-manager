@@ -18,22 +18,16 @@ Startup uses only the current user's `HKCU\Software\Microsoft\Windows\CurrentVer
 # wallpaper, settings, startup, or another running manager.
 .\stillshift.exe --dry-run --folder 'C:\Wallpapers' --report "$env:TEMP\stillshift-dry-run.txt"
 
-# Read fullscreen pause policy without changing wallpaper, focus or input.
-.\stillshift.exe --check-fullscreen --report "$env:TEMP\stillshift-fullscreen.txt"
-
 # Read the current Windows wallpaper, crop position and slideshow status.
 .\stillshift.exe --inspect --report "$env:TEMP\stillshift-state.txt"
 
 # Configure and start (only one manager instance allowed).
 .\stillshift.exe --folder 'C:\Wallpapers' --interval-minutes 60 --startup on
 
-# Control the running instance.
-.\stillshift.exe --next
+# Exit the running instance.
 .\stillshift.exe --exit
 ```
 
-GUI executables return immediately in an interactive PowerShell prompt. For scripted diagnostics use `Start-Process -Wait -PassThru` and check `ExitCode`. Without `--report`, diagnostic output is shown in a native message box. With `--report`, errors are written to that file with a nonzero exit status and no modal dialog. Reports can contain personal filenames and should be kept private. `--next` queues a request; successful command dispatch does not prove that Windows changed the wallpaper. Inspect the state afterwards.
+GUI executables return immediately in an interactive PowerShell prompt. For scripted diagnostics use `Start-Process -Wait -PassThru` and check `ExitCode`. Without `--report`, diagnostic output is shown in a native message box. With `--report`, errors are written to that file with a nonzero exit status and no modal dialog. Reports can contain personal filenames and should be kept private.
 
-`--simulate-events` queues the topology reconciliation path for development tests; it does not alter monitor settings. Physical disconnect/reconnect and sleep/wake testing are separate checks. 
-
-If Ctrl+Win+R is unavailable, a native message explains the conflict. Exit the other application and select Next wallpapers to retry registration. The Next command remains available without the hotkey.
+If Ctrl+Win+R is unavailable, a tray notification explains the conflict. Exit the other application and select Next wallpapers to retry registration. The Next command remains available without the hotkey.

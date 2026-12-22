@@ -32,7 +32,7 @@ for ($i = 0; $i -lt $Rotations; $i++) {
     do {
         Start-Sleep -Milliseconds 50
         $after = Status
-        if ($clock.Elapsed.TotalSeconds -gt 120) { throw 'Rotation did not complete; check pause/fullscreen and tray status' }
+        if ($clock.Elapsed.TotalSeconds -gt 120) { throw 'Rotation did not complete; check the tray status' }
     } while ($after -eq $before -or $after -notmatch 'applied:')
     $fields = @{}
     foreach ($match in [regex]::Matches($after,'([a-z_]+)=([0-9,]+)')) { $fields[$match.Groups[1].Value] = $match.Groups[2].Value }

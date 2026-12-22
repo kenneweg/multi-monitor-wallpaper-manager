@@ -1,9 +1,8 @@
 //! Win32 boundary. All UI and handles belong to the message-loop thread.
 #![allow(unsafe_op_in_unsafe_fn)]
 use std::{
-    collections::BTreeMap,
-    ffi::OsStr,
-    os::windows::ffi::OsStrExt,
+    ffi::{OsStr, OsString},
+    os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU32, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
@@ -26,15 +25,23 @@ use windows::{
 const CLASS: PCWSTR = w!("Stillshift.EventWindow.v1");
 const TRAY: u32 = WM_APP + 1;
 static TASKBAR_MESSAGE: AtomicU32 = AtomicU32::new(0);
-const DISPLAY_EVENT: u32 = WM_APP + 5;
-const RESUME_EVENT: u32 = WM_APP + 6;
-const TASKBAR_EVENT: u32 = WM_APP + 7;
 const NEXT: u32 = WM_APP + 2;
-const FULLSCREEN: u32 = WM_APP + 3;
-const SIMULATE: u32 = WM_APP + 4;
+/// Window procedure and hook callbacks only record events here. Nested modal loops
+/// dispatch to the same procedure, so the main loop still sees them afterwards.
+static EVENTS: AtomicU32 = AtomicU32::new(0);
+const NEXT_EVENT: u32 = 1;
+const DISPLAY_EVENT: u32 = 1 << 1;
+const TASKBAR_EVENT: u32 = 1 << 2;
+const ROTATE_EVENT: u32 = 1 << 3;
+const RECONCILE_EVENT: u32 = 1 << 4;
+const WINDOW_EVENT: u32 = 1 << 5;
+const FULLSCREEN_EVENT: u32 = 1 << 6;
 const ROTATE_TIMER: usize = 1;
 const RECONCILE_TIMER: usize = 2;
 const FULLSCREEN_TIMER: usize = 3;
+fn record(event: u32) {
+    EVENTS.fetch_or(event, Ordering::Relaxed);
+}
 fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
 }
@@ -146,24 +153,23 @@ impl Watch {
         // Watch the nearest existing ancestor too: deleting/renaming the folder itself
         // does not signal a notification on its own contents.
         if folder.is_dir() {
-            paths.push(folder.to_path_buf());
+            paths.push((
+                folder,
+                FILE_NOTIFY_CHANGE_FILE_NAME
+                    | FILE_NOTIFY_CHANGE_DIR_NAME
+                    | FILE_NOTIFY_CHANGE_LAST_WRITE
+                    | FILE_NOTIFY_CHANGE_SIZE,
+            ));
         }
         if let Some(parent) = folder.ancestors().skip(1).find(|p| p.is_dir()) {
-            paths.push(parent.to_path_buf());
+            paths.push((parent, FILE_NOTIFY_CHANGE_DIR_NAME));
         }
         let handles = paths
             .into_iter()
-            .filter_map(|p| unsafe {
-                FindFirstChangeNotificationW(
-                    PCWSTR(wide(p).as_ptr()),
-                    false,
-                    FILE_NOTIFY_CHANGE_FILE_NAME
-                        | FILE_NOTIFY_CHANGE_DIR_NAME
-                        | FILE_NOTIFY_CHANGE_LAST_WRITE
-                        | FILE_NOTIFY_CHANGE_SIZE,
-                )
-                .ok()
-                .map(Change)
+            .filter_map(|(path, filter)| unsafe {
+                FindFirstChangeNotificationW(PCWSTR(wide(path).as_ptr()), false, filter)
+                    .ok()
+                    .map(Change)
             })
             .collect();
         Self { handles }
@@ -173,15 +179,34 @@ impl Watch {
 unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match message {
         WM_DISPLAYCHANGE => {
-            let _ = PostMessageW(Some(hwnd), DISPLAY_EVENT, wp, lp);
+            record(DISPLAY_EVENT);
             LRESULT(0)
         }
         WM_POWERBROADCAST if wp.0 == 18 || wp.0 == 7 => {
-            let _ = PostMessageW(Some(hwnd), RESUME_EVENT, wp, lp);
+            record(DISPLAY_EVENT);
             LRESULT(1)
         }
+        WM_HOTKEY | NEXT => {
+            record(NEXT_EVENT);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wp.0 {
+                ROTATE_TIMER => record(ROTATE_EVENT),
+                RECONCILE_TIMER => {
+                    let _ = KillTimer(Some(hwnd), RECONCILE_TIMER);
+                    record(RECONCILE_EVENT);
+                }
+                FULLSCREEN_TIMER => {
+                    let _ = KillTimer(Some(hwnd), FULLSCREEN_TIMER);
+                    record(FULLSCREEN_EVENT);
+                }
+                _ => (),
+            }
+            LRESULT(0)
+        }
         m if m != 0 && m == TASKBAR_MESSAGE.load(Ordering::Relaxed) => {
-            let _ = PostMessageW(Some(hwnd), TASKBAR_EVENT, wp, lp);
+            record(TASKBAR_EVENT);
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -201,9 +226,7 @@ unsafe extern "system" fn winevent(
     _: u32,
 ) {
     if object == 0 && (event != EVENT_OBJECT_LOCATIONCHANGE || hwnd == GetForegroundWindow()) {
-        if let Ok(target) = FindWindowW(CLASS, None) {
-            let _ = PostMessageW(Some(target), FULLSCREEN, WPARAM(0), LPARAM(0));
-        }
+        record(WINDOW_EVENT);
     }
 }
 #[derive(Default)]
@@ -311,8 +334,35 @@ fn bounds(r: RECT) -> Bounds {
         bottom: r.bottom,
     }
 }
+/// Classify a visible top-level window from its attributes alone.
+fn is_fullscreen(
+    style: WINDOW_STYLE,
+    ex_style: WINDOW_EX_STYLE,
+    cloaked: bool,
+    class: &[u16],
+    window: Bounds,
+    monitor: Bounds,
+) -> bool {
+    let ordinary_maximized =
+        style.contains(WS_MAXIMIZE) && (style & (WS_CAPTION | WS_THICKFRAME)).0 != 0;
+    let overlay = (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)).0 != 0;
+    let shell = [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+    ]
+    .iter()
+    .any(|name| name.encode_utf16().eq(class.iter().copied()));
+    !cloaked
+        && !style.contains(WS_MINIMIZE)
+        && !ordinary_maximized
+        && !overlay
+        && !shell
+        && covers_monitor(window, monitor)
+}
 unsafe extern "system" fn fullscreen_window(hwnd: HWND, parameter: LPARAM) -> BOOL {
-    if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+    if !IsWindowVisible(hwnd).as_bool() {
         return BOOL(1);
     }
     let mut cloaked = 0u32;
@@ -322,23 +372,8 @@ unsafe extern "system" fn fullscreen_window(hwnd: HWND, parameter: LPARAM) -> BO
         (&mut cloaked as *mut u32).cast(),
         size_of::<u32>() as u32,
     );
-    if cloaked != 0 {
-        return BOOL(1);
-    }
     let mut class = [0u16; 128];
     let length = GetClassNameW(hwnd, &mut class).max(0) as usize;
-    let class = &class[..length];
-    for excluded in [
-        b"Progman".as_slice(),
-        b"WorkerW",
-        b"Shell_TrayWnd",
-        b"Shell_SecondaryTrayWnd",
-    ] {
-        if class.len() == excluded.len() && class.iter().zip(excluded).all(|(a, b)| *a == *b as u16)
-        {
-            return BOOL(1);
-        }
-    }
     let mut rectangle = RECT::default();
     if DwmGetWindowAttribute(
         hwnd,
@@ -360,7 +395,14 @@ unsafe extern "system" fn fullscreen_window(hwnd: HWND, parameter: LPARAM) -> BO
         &mut monitor,
     )
     .as_bool()
-        && covers_monitor(bounds(rectangle), bounds(monitor.rcMonitor))
+        && is_fullscreen(
+            WINDOW_STYLE(GetWindowLongW(hwnd, GWL_STYLE) as u32),
+            WINDOW_EX_STYLE(GetWindowLongW(hwnd, GWL_EXSTYLE) as u32),
+            cloaked != 0,
+            &class[..length],
+            bounds(rectangle),
+            bounds(monitor.rcMonitor),
+        )
     {
         // EnumWindows is synchronous; parameter points to the caller's live bool.
         *(parameter.0 as *mut bool) = true;
@@ -443,7 +485,12 @@ fn startup_enabled() -> bool {
         .is_ok()
     }
 }
-fn tray(hwnd: HWND, operation: NOTIFY_ICON_MESSAGE, status: &str) -> Result<(), String> {
+fn tray(
+    hwnd: HWND,
+    operation: NOTIFY_ICON_MESSAGE,
+    status: &str,
+    warning: &str,
+) -> Result<(), String> {
     unsafe {
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -456,6 +503,13 @@ fn tray(hwnd: HWND, operation: NOTIFY_ICON_MESSAGE, status: &str) -> Result<(), 
         };
         for (to, from) in data.szTip.iter_mut().take(127).zip(status.encode_utf16()) {
             *to = from;
+        }
+        if !warning.is_empty() {
+            data.uFlags |= NIF_INFO;
+            data.dwInfoFlags = NIIF_WARNING;
+            for (to, from) in data.szInfo.iter_mut().take(255).zip(warning.encode_utf16()) {
+                *to = from;
+            }
         }
         Shell_NotifyIconW(operation, &data).ok().map_err(err)
     }
@@ -508,9 +562,6 @@ fn menu(hwnd: HWND, config: &Config, status: &str) -> u32 {
 }
 
 /// COM interfaces and temporary decoder buffers are scoped to an operation.
-fn shell_operation(mode: &str, input: &str) -> Result<String, String> {
-    unsafe { operation(mode, input) }
-}
 struct Com;
 impl Com {
     unsafe fn new() -> Result<Self, String> {
@@ -537,23 +588,28 @@ impl Drop for ComString {
     }
 }
 impl ComString {
-    unsafe fn text(&self) -> String {
-        self.0.to_string().unwrap_or_default()
+    unsafe fn path(&self) -> PathBuf {
+        OsString::from_wide(self.0.as_wide()).into()
+    }
+    fn id(&self) -> PCWSTR {
+        PCWSTR(self.0.0)
     }
 }
-unsafe fn monitors(wall: &IDesktopWallpaper) -> Result<Vec<String>, String> {
+unsafe fn desktop() -> Result<IDesktopWallpaper, String> {
+    CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(err)
+}
+unsafe fn attached_rect(wall: &IDesktopWallpaper, id: PCWSTR) -> Option<RECT> {
+    // The generated wrapper accepts S_FALSE; use the vtable to retain its meaning.
+    let mut rect = RECT::default();
+    let hr = (Interface::vtable(wall).GetMonitorRECT)(Interface::as_raw(wall), id, &mut rect);
+    (hr == S_OK && rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
+}
+unsafe fn monitors(wall: &IDesktopWallpaper) -> Result<Vec<(ComString, RECT)>, String> {
     let mut result = Vec::new();
     for i in 0..wall.GetMonitorDevicePathCount().map_err(err)? {
-        let path = ComString(wall.GetMonitorDevicePathAt(i).map_err(err)?);
-        // The generated wrapper accepts S_FALSE; use the vtable to retain its meaning.
-        let mut rect = RECT::default();
-        let hr = (Interface::vtable(wall).GetMonitorRECT)(
-            Interface::as_raw(wall),
-            PCWSTR(path.0.0),
-            &mut rect,
-        );
-        if hr == S_OK && rect.right > rect.left && rect.bottom > rect.top {
-            result.push(path.text());
+        let id = ComString(wall.GetMonitorDevicePathAt(i).map_err(err)?);
+        if let Some(rect) = attached_rect(wall, id.id()) {
+            result.push((id, rect));
         }
     }
     Ok(result)
@@ -620,106 +676,110 @@ unsafe fn process_cpu_ticks() -> Result<u64, String> {
     let ticks = |t: FILETIME| ((t.dwHighDateTime as u64) << 32) | t.dwLowDateTime as u64;
     Ok(ticks(kernel) + ticks(user))
 }
-unsafe fn operation(mode: &str, input: &str) -> Result<String, String> {
-    let cpu_start = process_cpu_ticks()?;
+unsafe fn choose_folder(owner: HWND) -> Result<Option<PathBuf>, String> {
     let _com = Com::new()?;
-    if mode == "choose" {
-        let dialog: IFileOpenDialog =
-            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(err)?;
-        dialog
-            .SetOptions(
-                FOS_PICKFOLDERS
-                    | FOS_FORCEFILESYSTEM
-                    | FOS_PATHMUSTEXIST
-                    | FOS_NOCHANGEDIR
-                    | FOS_DONTADDTORECENT,
-            )
-            .map_err(err)?;
-        dialog
-            .SetTitle(w!("Stillshift — choose a local wallpaper folder"))
-            .map_err(err)?;
-        let owner = FindWindowW(CLASS, None).ok();
-        match dialog.Show(owner) {
-            Ok(()) => (),
-            Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => {
-                return Ok(String::new());
-            }
-            Err(e) => return Err(err(e)),
-        }
-        let chosen = ComString(
-            dialog
-                .GetResult()
-                .map_err(err)?
-                .GetDisplayName(SIGDN_FILESYSPATH)
-                .map_err(err)?,
-        );
-        let path = chosen.text();
-        local_folder(Path::new(&path))?;
-        return Ok(path);
+    let dialog: IFileOpenDialog =
+        CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).map_err(err)?;
+    dialog
+        .SetOptions(
+            FOS_PICKFOLDERS
+                | FOS_FORCEFILESYSTEM
+                | FOS_PATHMUSTEXIST
+                | FOS_NOCHANGEDIR
+                | FOS_DONTADDTORECENT,
+        )
+        .map_err(err)?;
+    dialog
+        .SetTitle(w!("Stillshift — choose a local wallpaper folder"))
+        .map_err(err)?;
+    match dialog.Show(Some(owner)) {
+        Ok(()) => (),
+        Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => return Ok(None),
+        Err(e) => return Err(err(e)),
     }
-    let wall: IDesktopWallpaper =
-        CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(err)?;
-    let monitors = monitors(&wall)?;
-    if mode == "monitors" {
-        return Ok(monitors.join("\n"));
-    }
-    if mode == "inspect" {
-        let mut output = format!(
-            "position={}\nstatus={}\n",
-            wall.GetPosition().map_err(err)?.0,
-            wall.GetStatus().map_err(err)?.0
-        );
-        let mut options = DESKTOP_SLIDESHOW_OPTIONS::default();
-        let mut tick = 0;
-        wall.GetSlideshowOptions(&mut options, &mut tick)
-            .map_err(err)?;
+    let chosen = ComString(
+        dialog
+            .GetResult()
+            .map_err(err)?
+            .GetDisplayName(SIGDN_FILESYSPATH)
+            .map_err(err)?,
+    );
+    let path = chosen.path();
+    local_folder(&path)?;
+    Ok(Some(path))
+}
+unsafe fn monitor_count() -> Result<usize, String> {
+    let _com = Com::new()?;
+    Ok(monitors(&desktop()?)?.len())
+}
+unsafe fn inspect_desktop() -> Result<String, String> {
+    let _com = Com::new()?;
+    let wall = desktop()?;
+    let mut output = format!(
+        "position={}\nstatus={}\n",
+        wall.GetPosition().map_err(err)?.0,
+        wall.GetStatus().map_err(err)?.0
+    );
+    let mut options = DESKTOP_SLIDESHOW_OPTIONS::default();
+    let mut tick = 0;
+    wall.GetSlideshowOptions(&mut options, &mut tick)
+        .map_err(err)?;
+    output.push_str(&format!(
+        "slideshow_options={}\nslideshow_ms={tick}\n",
+        options.0
+    ));
+    for (i, (id, rect)) in monitors(&wall)?.iter().enumerate() {
+        let path = ComString(wall.GetWallpaper(id.id()).map_err(err)?);
         output.push_str(&format!(
-            "slideshow_options={}\nslideshow_ms={tick}\n",
-            options.0
+            "monitor={i}\nrect={},{},{},{}\nwallpaper={}\n",
+            rect.left,
+            rect.top,
+            rect.right,
+            rect.bottom,
+            path.path().display()
         ));
-        for (i, id) in monitors.iter().enumerate() {
-            let id = wide(id);
-            let rect = wall.GetMonitorRECT(PCWSTR(id.as_ptr())).map_err(err)?;
-            let path = ComString(wall.GetWallpaper(PCWSTR(id.as_ptr())).map_err(err)?);
-            output.push_str(&format!(
-                "monitor={i}\nrect={},{},{},{}\nwallpaper={}\n",
-                rect.left,
-                rect.top,
-                rect.right,
-                rect.bottom,
-                path.text()
-            ));
-        }
-        return Ok(output);
     }
-    if mode != "apply" && mode != "validate" {
-        return Err("Unknown shell operation".into());
-    }
-    let paths: Vec<PathBuf> = input.lines().map(PathBuf::from).collect();
-    if mode == "apply" && paths.len() != monitors.len() {
-        return Err("Monitor topology changed; rotation cancelled".into());
-    }
+    Ok(output)
+}
+/// Return the paths Windows cannot decode.
+unsafe fn undecodable(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let _com = Com::new()?;
     let factory: IWICImagingFactory =
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(err)?;
-    let mut bad = Vec::new();
-    for (i, path) in paths.iter().enumerate() {
-        if valid_image(&factory, path).is_err() {
-            bad.push(i.to_string());
-        }
+    Ok(paths
+        .iter()
+        .filter(|path| valid_image(&factory, path).is_err())
+        .cloned()
+        .collect())
+}
+enum Outcome {
+    Applied(String),
+    Rejected(Vec<PathBuf>),
+}
+unsafe fn apply(paths: &[PathBuf]) -> Result<Outcome, String> {
+    let cpu_start = process_cpu_ticks()?;
+    let _com = Com::new()?;
+    let wall = desktop()?;
+    let monitors = monitors(&wall)?;
+    if paths.len() != monitors.len() {
+        return Err("Monitor topology changed; rotation cancelled".into());
     }
-    drop(factory);
+    let bad = undecodable(paths)?;
     if !bad.is_empty() {
-        return Ok(format!("bad:{}", bad.join(",")));
-    }
-    if mode == "validate" {
-        return Ok(format!("valid:{}", paths.len()));
+        return Ok(Outcome::Rejected(bad));
     }
     wall.SetPosition(DWPOS_FILL).map_err(err)?;
     let start = Instant::now();
     let mut times = Vec::new();
-    for (id, path) in monitors.iter().zip(paths.iter()) {
-        wall.SetWallpaper(PCWSTR(wide(id).as_ptr()), PCWSTR(wide(path).as_ptr()))
-            .map_err(err)?;
+    for ((id, _), path) in monitors.iter().zip(paths) {
+        if let Err(e) = wall.SetWallpaper(id.id(), PCWSTR(wide(path).as_ptr())) {
+            // Blame the image only while its monitor is still attached.
+            return if attached_rect(&wall, id.id()).is_some() {
+                Ok(Outcome::Rejected(vec![path.clone()]))
+            } else {
+                Err(err(e))
+            };
+        }
         times.push(start.elapsed().as_micros().to_string());
     }
     let mut memory = PROCESS_MEMORY_COUNTERS_EX {
@@ -733,14 +793,14 @@ unsafe fn operation(mode: &str, input: &str) -> Result<String, String> {
     )
     .ok()
     .map_err(err)?;
-    Ok(format!(
+    Ok(Outcome::Applied(format!(
         "applied:{};call_completion_us={};operation_cpu_us={};process_peak_commit={};process_peak_ws={}",
         paths.len(),
         times.join(","),
         (process_cpu_ticks()? - cpu_start) / 10,
         memory.PeakPagefileUsage,
         memory.PeakWorkingSetSize
-    ))
+    )))
 }
 
 struct App {
@@ -749,43 +809,95 @@ struct App {
     watch: Watch,
     hwnd: HWND,
     hooks: Hooks,
-    status: String,
     hotkey: bool,
     pending: bool,
-    pending_manual: bool,
     topology_pending: bool,
+    folder_unavailable: bool,
+    error: Option<String>,
+    last_change_ms: Option<u128>,
 }
 impl App {
-    fn status(&mut self, text: String) {
-        self.status = text;
-        unsafe {
-            let _ = SetWindowTextW(self.hwnd, PCWSTR(wide(&self.status).as_ptr()));
+    fn new(config: Config, hwnd: HWND) -> Self {
+        Self {
+            config,
+            collection: Collection::new(seed()),
+            watch: Watch {
+                handles: Vec::new(),
+            },
+            hwnd,
+            hooks: Hooks::default(),
+            hotkey: false,
+            pending: false,
+            topology_pending: false,
+            folder_unavailable: false,
+            error: None,
+            last_change_ms: None,
         }
-        let _ = tray(self.hwnd, NIM_MODIFY, &self.status);
+    }
+    fn status(&self) -> String {
+        let images = self.collection.available();
+        if self.folder_unavailable || self.config.folder.as_os_str().is_empty() {
+            "Stillshift — folder unavailable; choose a local folder".into()
+        } else if let Some(error) = &self.error {
+            format!("Stillshift — {error}")
+        } else if self.config.paused {
+            "Stillshift — paused".into()
+        } else if self.pending {
+            "Stillshift — waiting for fullscreen application".into()
+        } else if let Some(ms) = self.last_change_ms {
+            format!("Stillshift — {images} images; last change {ms} ms")
+        } else {
+            format!("Stillshift — {images} images")
+        }
+    }
+    /// Benchmark details go only to the hidden window title, never the tray.
+    fn show(&self, diagnostic: &str) {
+        let status = self.status();
+        let title = if diagnostic.is_empty() {
+            wide(&status)
+        } else {
+            wide(format!("{status}; {diagnostic}"))
+        };
+        unsafe {
+            let _ = SetWindowTextW(self.hwnd, PCWSTR(title.as_ptr()));
+        }
+        if tray(self.hwnd, NIM_MODIFY, &status, "").is_err() {
+            self.add_icon();
+        }
+    }
+    /// The shell may not be ready; TaskbarCreated and later status changes retry.
+    fn add_icon(&self) {
+        let warning = if self.hotkey {
+            ""
+        } else {
+            "Ctrl+Win+R is already registered by another application or Windows. Use Next wallpapers in the tray menu. Exit the conflicting application, then choose Next to retry registration."
+        };
+        let _ = tray(self.hwnd, NIM_ADD, &self.status(), warning);
+    }
+    fn register_hotkey(&mut self) {
+        if !self.hotkey {
+            self.hotkey = unsafe {
+                RegisterHotKey(
+                    Some(self.hwnd),
+                    1,
+                    MOD_CONTROL | MOD_WIN | MOD_NOREPEAT,
+                    b'R' as u32,
+                )
+            }
+            .is_ok();
+        }
+    }
+    fn next(&mut self) -> Result<(), String> {
+        self.register_hotkey();
+        self.rotate(true)
     }
     fn refresh(&mut self) {
-        self.watch = if local_folder(&self.config.folder).is_ok() {
-            Watch::new(&self.config.folder)
-        } else {
-            Watch {
-                handles: Vec::new(),
-            }
-        };
-        let result =
-            local_folder(&self.config.folder).and_then(|_| scan(&self.config.folder).map_err(err));
-        match result {
-            Ok(files) => {
-                self.collection.reconcile(files);
-                self.status(format!(
-                    "Stillshift — {} images",
-                    self.collection.available()
-                ));
-            }
-            Err(_) => {
-                self.collection.reconcile(BTreeMap::new());
-                self.status("Stillshift — folder unavailable; choose a local folder".into());
-            }
-        }
+        let files = local_folder(&self.config.folder).and_then(|_| {
+            self.watch = Watch::new(&self.config.folder);
+            scan(&self.config.folder).map_err(err)
+        });
+        self.folder_unavailable = files.is_err();
+        self.collection.reconcile(files.unwrap_or_default());
     }
     fn timer(&self) -> Result<(), String> {
         unsafe {
@@ -805,98 +917,113 @@ impl App {
         }
     }
     fn rotate(&mut self, manual: bool) -> Result<(), String> {
+        EVENTS.fetch_and(!ROTATE_EVENT, Ordering::Relaxed);
         let outcome = self.try_rotate(manual);
         let timer = self.timer();
-        outcome.and(timer)
+        let outcome = outcome.and_then(|diagnostic| timer.map(|_| diagnostic));
+        self.error = outcome.as_ref().err().cloned();
+        self.show(outcome.as_deref().unwrap_or_default());
+        outcome.map(|_| ())
     }
-    fn try_rotate(&mut self, manual: bool) -> Result<(), String> {
+    /// Return benchmark details, or an empty string when the rotation is deferred.
+    fn try_rotate(&mut self, manual: bool) -> Result<String, String> {
         if self.config.paused && !manual {
             self.pending = true;
-            self.status("Stillshift — schedule paused".into());
-            return Ok(());
+            return Ok(String::new());
         }
-        if self.config.fullscreen_pause && fullscreen() {
-            self.pending = true;
-            self.pending_manual |= manual;
+        if !manual && self.config.fullscreen_pause && fullscreen() {
             if self.hooks.foreground.is_none() {
-                match hooks(true) {
-                    Ok(hooks) => self.hooks = hooks,
-                    Err(e) => {
-                        self.pending = false;
-                        self.pending_manual = false;
-                        return Err(e);
-                    }
-                }
+                self.pending = false;
+                self.hooks = hooks(true)?;
             }
-            self.status("Stillshift — waiting for fullscreen application".into());
             // Close the inspection/subscription race without periodic retry polling.
             if fullscreen() {
-                return Ok(());
+                self.pending = true;
+                return Ok(String::new());
             }
         }
         self.pending = false;
-        self.pending_manual = false;
         self.hooks = Hooks::default();
         let started = Instant::now();
         self.refresh();
-        let ids = shell_operation("monitors", "")?;
-        let count = ids.lines().count();
+        let count = unsafe { monitor_count() }?;
         if count == 0 {
             return Err("No attached monitors; waiting for display change".into());
         }
-        let limit = self.collection.available() + 1;
-        for _ in 0..limit {
+        // Every retry rejects at least one image, so assign eventually fails.
+        loop {
             let plan = self.collection.assign(count)?;
-            let input = plan
-                .iter()
-                .map(|p| p.to_str().ok_or("Image path is not Unicode"))
-                .collect::<Result<Vec<_>, _>>()?
-                .join("\n");
-            let outcome = shell_operation("apply", &input)?;
-            if let Some(bad) = outcome.strip_prefix("bad:") {
-                for index in bad.split(',').filter_map(|s| s.parse::<usize>().ok()) {
-                    if let Some(path) = plan.get(index) {
+            match unsafe { apply(&plan) } {
+                Ok(Outcome::Applied(diagnostic)) => {
+                    self.last_change_ms = Some(started.elapsed().as_millis());
+                    return Ok(diagnostic);
+                }
+                Ok(Outcome::Rejected(bad)) => {
+                    for path in &bad {
                         self.collection.reject(path);
                     }
+                    self.collection.return_unapplied(plan);
                 }
-                self.collection.return_unapplied(plan);
-                continue;
+                Err(e) => {
+                    self.collection.return_unapplied(plan);
+                    return Err(e);
+                }
             }
-            self.status(format!(
-                "Stillshift — {} images; last change {} ms",
-                self.collection.available(),
-                started.elapsed().as_millis()
-            ));
-            // Keep benchmark details out of the user-facing tray menu/tooltip.
-            let diagnostic = format!("{}; {}", self.status, outcome);
-            unsafe {
-                let _ = SetWindowTextW(self.hwnd, PCWSTR(wide(diagnostic).as_ptr()));
-            }
-            return Ok(());
         }
-        Err("No usable wallpapers; desktop unchanged".into())
+    }
+    fn handle(&mut self, mut events: u32) {
+        if events & TASKBAR_EVENT != 0 {
+            self.add_icon();
+        }
+        if events & DISPLAY_EVENT != 0 {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), ROTATE_TIMER);
+                SetTimer(Some(self.hwnd), RECONCILE_TIMER, 1500, None);
+            }
+            self.topology_pending = true;
+            events &= !RECONCILE_EVENT;
+        }
+        let mut due = events & ROTATE_EVENT != 0 && !self.topology_pending;
+        if events & RECONCILE_EVENT != 0 {
+            if self.topology_pending {
+                self.topology_pending = false;
+                due = true;
+            } else {
+                self.refresh();
+                self.show("");
+            }
+        }
+        // rotate() keeps its own failure in the status.
+        if events & NEXT_EVENT != 0 {
+            let _ = self.next();
+        } else if due {
+            let _ = self.rotate(false);
+        }
+        if events & WINDOW_EVENT != 0 && self.pending {
+            unsafe {
+                SetTimer(Some(self.hwnd), FULLSCREEN_TIMER, 200, None);
+            }
+        }
+        if events & FULLSCREEN_EVENT != 0 && self.pending && !self.config.paused {
+            if let Err(e) = self.hooks.retarget() {
+                self.error = Some(e);
+                self.show("");
+            } else if !fullscreen() {
+                let _ = self.rotate(false);
+            }
+        }
     }
     fn command(&mut self, id: u32) -> Result<bool, String> {
         match id {
-            1 => {
-                if !self.hotkey {
-                    unsafe {
-                        self.hotkey = RegisterHotKey(
-                            Some(self.hwnd),
-                            1,
-                            MOD_CONTROL | MOD_WIN | MOD_NOREPEAT,
-                            b'R' as u32,
-                        )
-                        .is_ok();
-                    }
-                }
-                self.rotate(true)?;
-            }
+            1 => self.next()?,
             2 => {
-                let folder = shell_operation("choose", "")?;
-                if !folder.is_empty() {
-                    self.config.folder = folder.into();
-                    save(&self.config)?;
+                if let Some(folder) = unsafe { choose_folder(self.hwnd) }? {
+                    let config = Config {
+                        folder,
+                        ..self.config.clone()
+                    };
+                    save(&config)?;
+                    self.config = config;
                     self.collection = Collection::new(seed());
                     self.refresh();
                     self.rotate(false)?;
@@ -906,25 +1033,22 @@ impl App {
                 self.config.paused = !self.config.paused;
                 save(&self.config)?;
                 self.timer()?;
-                if self.config.paused && !self.pending_manual {
+                if self.config.paused {
                     self.hooks = Hooks::default();
                 }
                 if !self.config.paused && self.pending {
-                    self.rotate(self.pending_manual)?;
-                }
-                self.status(if self.config.paused {
-                    "Stillshift — paused".into()
+                    self.rotate(false)?;
                 } else {
-                    "Stillshift — resumed".into()
-                });
+                    self.show("");
+                }
             }
             4 => {
                 self.config.fullscreen_pause = !self.config.fullscreen_pause;
                 save(&self.config)?;
                 if !self.config.fullscreen_pause {
                     self.hooks = Hooks::default();
-                    if self.pending && (!self.config.paused || self.pending_manual) {
-                        self.rotate(self.pending_manual)?;
+                    if self.pending && !self.config.paused {
+                        self.rotate(false)?;
                     }
                 }
                 self.timer()?;
@@ -960,8 +1084,7 @@ pub fn run() -> Result<(), String> {
     let mut startup_option = None;
     let mut dry_run = false;
     let mut inspect = false;
-    let mut check_fullscreen = false;
-    let mut command = None;
+    let mut exit = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -971,42 +1094,25 @@ pub fn run() -> Result<(), String> {
             "--report" => report = Some(PathBuf::from(iter.next().ok_or("Missing report path")?)),
             "--dry-run" => dry_run = true,
             "--inspect" => inspect = true,
-            "--check-fullscreen" => check_fullscreen = true,
-            "--next" => command = Some(NEXT),
-            "--exit" => command = Some(WM_CLOSE),
-            "--simulate-events" => command = Some(SIMULATE),
-            _ => return Err("Usage: stillshift [--folder PATH] [--interval-minutes 1..10080] [--startup on|off] [--dry-run | --inspect | --check-fullscreen] [--report FILE] [--next | --exit | --simulate-events]".into()),
+            "--exit" => exit = true,
+            _ => return Err("Usage: stillshift [--folder PATH] [--interval-minutes 1..10080] [--startup on|off] [--dry-run | --inspect] [--report FILE] [--exit]".into()),
         }
     }
-    if report.is_some() && !(dry_run || inspect || check_fullscreen) {
-        return Err("--report requires --dry-run, --inspect or --check-fullscreen".into());
+    if report.is_some() && !(dry_run || inspect) {
+        return Err("--report requires --dry-run or --inspect".into());
     }
-    if let Some(message) = command {
+    if exit {
         if dry_run || inspect || folder.is_some() || minutes.is_some() || startup_option.is_some() {
-            return Err(
-                "Control commands cannot be combined with configuration or inspection".into(),
-            );
+            return Err("--exit cannot be combined with configuration or inspection".into());
         }
         unsafe {
             let hwnd = FindWindowW(CLASS, None).map_err(|_| "Stillshift is not running")?;
-            PostMessageW(Some(hwnd), message, WPARAM(0), LPARAM(0)).map_err(err)?;
-        }
-        return Ok(());
-    }
-    if check_fullscreen {
-        let state = unsafe { SHQueryUserNotificationState() }
-            .map(|s| s.0.to_string())
-            .unwrap_or_else(|_| "unavailable".into());
-        let text = format!("notification_state={state}\nfullscreen={}\n", fullscreen());
-        if let Some(path) = report {
-            std::fs::write(path, text).map_err(err)?;
-        } else {
-            notify(&text);
+            PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).map_err(err)?;
         }
         return Ok(());
     }
     if inspect {
-        let text = shell_operation("inspect", "")?;
+        let text = unsafe { inspect_desktop() }?;
         if let Some(path) = report {
             std::fs::write(path, text).map_err(err)?;
         } else {
@@ -1025,29 +1131,23 @@ pub fn run() -> Result<(), String> {
     if dry_run {
         local_folder(&config.folder)?;
         let files = scan(&config.folder).map_err(err)?;
-        let input = files
-            .keys()
-            .map(|p| p.to_str().ok_or("Image path is not Unicode"))
-            .collect::<Result<Vec<_>, _>>()?
-            .join("\n");
-        let validation = shell_operation("validate", &input)?;
         let paths: Vec<_> = files.keys().cloned().collect();
+        let bad = unsafe { undecodable(&paths) }?;
         let mut bag = Collection::new(seed());
         bag.reconcile(files);
-        let count = shell_operation("monitors", "")?.lines().count();
-        if let Some(bad) = validation.strip_prefix("bad:") {
-            for index in bad.split(',').filter_map(|s| s.parse::<usize>().ok()) {
-                if let Some(path) = paths.get(index) {
-                    bag.reject(path);
-                }
-            }
+        for path in &bad {
+            bag.reject(path);
         }
+        let count = unsafe { monitor_count() }?;
         let plan = bag.assign(count)?;
         let text = format!(
-            "Dry run: no desktop, settings or startup changes\nimages={}\nmonitors={}\n{}\nplan={}\n",
+            "Dry run: no desktop, settings or startup changes\nimages={}\nmonitors={}\nvalid={}\n{}plan={}\n",
             bag.total(),
             count,
-            validation,
+            bag.available(),
+            bad.iter()
+                .map(|p| format!("rejected={}\n", p.display()))
+                .collect::<String>(),
             plan.iter()
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
@@ -1109,44 +1209,51 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
         RegisterWindowMessageW(w!("TaskbarCreated")),
         Ordering::Relaxed,
     );
-    let hotkey = RegisterHotKey(
-        Some(hwnd),
-        1,
-        MOD_CONTROL | MOD_WIN | MOD_NOREPEAT,
-        b'R' as u32,
-    )
-    .is_ok();
-    let event_hooks = Hooks::default();
-    let mut app = App {
-        config,
-        collection: Collection::new(seed()),
-        watch: Watch {
-            handles: Vec::new(),
-        },
-        hwnd,
-        hooks: event_hooks,
-        status: "Stillshift".into(),
-        hotkey,
-        pending: false,
-        pending_manual: false,
-        topology_pending: false,
-    };
-    tray(hwnd, NIM_ADD, &app.status)?;
-    if !hotkey {
-        notify(
-            "Ctrl+Win+R is already registered by another application or Windows. Stillshift is running; use Next wallpapers in its tray menu. Exit the conflicting application, then choose Next to retry registration.",
-        );
-    }
+    let mut app = App::new(config, hwnd);
+    app.register_hotkey();
+    app.add_icon();
     if app.config.folder.as_os_str().is_empty() {
         if let Err(e) = app.command(2) {
-            app.status(format!("Stillshift — {e}"));
+            app.error = Some(e);
+            app.show("");
         }
-    } else if let Err(e) = app.rotate(false) {
-        app.status(format!("Stillshift — {e}"));
+    } else {
+        let _ = app.rotate(false);
     }
     app.timer()?;
     let mut running = true;
-    while running {
+    loop {
+        let mut message = MSG::default();
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            match message.message {
+                WM_QUIT => running = false,
+                TRAY if matches!(
+                    message.lParam.0 as u32,
+                    WM_RBUTTONUP | WM_CONTEXTMENU | WM_LBUTTONUP
+                ) =>
+                {
+                    let id = menu(hwnd, &app.config, &app.status());
+                    match app.command(id) {
+                        Ok(true) => (),
+                        Ok(false) => running = false,
+                        Err(e) => notify(&e),
+                    }
+                }
+                _ => {
+                    let _ = TranslateMessage(&message);
+                    DispatchMessageW(&message);
+                }
+            }
+        }
+        if !running {
+            break;
+        }
+        // Sent messages and hook callbacks run inside PeekMessage, so check before waiting.
+        let events = EVENTS.swap(0, Ordering::Relaxed);
+        if events != 0 {
+            app.handle(events);
+            continue;
+        }
         let handles: Vec<HANDLE> = app.watch.handles.iter().map(|h| h.0).collect();
         let wait =
             MsgWaitForMultipleObjectsEx(Some(&handles), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -1165,97 +1272,8 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
                 None,
             );
         }
-        let mut message = MSG::default();
-        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-            let outcome = match message.message {
-                WM_QUIT => {
-                    running = false;
-                    Ok(())
-                }
-                WM_HOTKEY | NEXT => {
-                    if !app.hotkey {
-                        app.hotkey = RegisterHotKey(
-                            Some(hwnd),
-                            1,
-                            MOD_CONTROL | MOD_WIN | MOD_NOREPEAT,
-                            b'R' as u32,
-                        )
-                        .is_ok();
-                    }
-                    app.rotate(true)
-                }
-                WM_TIMER if message.wParam.0 == ROTATE_TIMER => {
-                    if app.topology_pending {
-                        Ok(())
-                    } else {
-                        app.rotate(false)
-                    }
-                }
-                WM_TIMER if message.wParam.0 == RECONCILE_TIMER => {
-                    let _ = KillTimer(Some(hwnd), RECONCILE_TIMER);
-                    if app.topology_pending {
-                        app.topology_pending = false;
-                        app.rotate(false)
-                    } else {
-                        app.refresh();
-                        Ok(())
-                    }
-                }
-                WM_TIMER if message.wParam.0 == FULLSCREEN_TIMER => {
-                    let _ = KillTimer(Some(hwnd), FULLSCREEN_TIMER);
-                    if app.pending && (!app.config.paused || app.pending_manual) {
-                        match app.hooks.retarget() {
-                            Err(e) => Err(e),
-                            Ok(()) if !fullscreen() => app.rotate(app.pending_manual),
-                            Ok(()) => Ok(()),
-                        }
-                    } else {
-                        Ok(())
-                    }
-                }
-                FULLSCREEN => {
-                    if app.pending {
-                        SetTimer(Some(hwnd), FULLSCREEN_TIMER, 200, None);
-                    }
-                    Ok(())
-                }
-
-                DISPLAY_EVENT | SIMULATE | RESUME_EVENT => {
-                    let _ = KillTimer(Some(hwnd), ROTATE_TIMER);
-                    app.topology_pending = true;
-                    SetTimer(Some(hwnd), RECONCILE_TIMER, 1500, None);
-                    Ok(())
-                }
-                TRAY if matches!(
-                    message.lParam.0 as u32,
-                    WM_RBUTTONUP | WM_CONTEXTMENU | WM_LBUTTONUP
-                ) =>
-                {
-                    let id = menu(hwnd, &app.config, &app.status);
-                    match app.command(id) {
-                        Ok(value) => {
-                            running = value;
-                            Ok(())
-                        }
-                        Err(e) => {
-                            notify(&e);
-                            Err(e)
-                        }
-                    }
-                }
-                TASKBAR_EVENT => tray(hwnd, NIM_ADD, &app.status),
-                _ => {
-                    let _ = TranslateMessage(&message);
-                    DispatchMessageW(&message);
-                    Ok(())
-                }
-            };
-            if let Err(e) = outcome {
-                app.status(format!("Stillshift — {e}"));
-            }
-        }
     }
-    let _ = tray(hwnd, NIM_DELETE, "");
+    let _ = tray(hwnd, NIM_DELETE, "", "");
     let _ = UnregisterHotKey(Some(hwnd), 1);
     let _ = DestroyWindow(hwnd);
     Ok(())
@@ -1276,6 +1294,80 @@ mod tests {
         }
         let temp = std::env::temp_dir();
         assert!(local_folder(&temp).is_ok());
+    }
+    const SCREEN: Bounds = Bounds {
+        left: -1920,
+        top: 0,
+        right: 0,
+        bottom: 1080,
+    };
+    fn covering(style: WINDOW_STYLE, ex_style: WINDOW_EX_STYLE) -> bool {
+        is_fullscreen(style, ex_style, false, &[], SCREEN, SCREEN)
+    }
+    #[test]
+    fn borderless_windows_covering_a_monitor_are_fullscreen() {
+        let none = WINDOW_EX_STYLE::default();
+        assert!(covering(WS_POPUP | WS_VISIBLE, none));
+        assert!(covering(WS_POPUP | WS_VISIBLE | WS_MAXIMIZE, none));
+        assert!(covering(WS_POPUP, WS_EX_TOPMOST | WS_EX_LAYERED));
+        let partial = Bounds {
+            bottom: 1040,
+            ..SCREEN
+        };
+        assert!(!is_fullscreen(WS_POPUP, none, false, &[], partial, SCREEN));
+    }
+    #[test]
+    fn ordinary_maximized_and_minimized_windows_are_not_fullscreen() {
+        let none = WINDOW_EX_STYLE::default();
+        assert!(!covering(WS_OVERLAPPEDWINDOW | WS_MAXIMIZE, none));
+        assert!(!covering(WS_THICKFRAME | WS_MAXIMIZE, none));
+        assert!(!covering(WS_POPUP | WS_MINIMIZE, none));
+    }
+    #[test]
+    fn overlays_cloaked_windows_and_the_shell_are_not_fullscreen() {
+        for ex_style in [WS_EX_TOOLWINDOW, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT] {
+            assert!(!covering(WS_POPUP, ex_style), "{ex_style:?}");
+        }
+        let none = WINDOW_EX_STYLE::default();
+        assert!(!is_fullscreen(WS_POPUP, none, true, &[], SCREEN, SCREEN));
+        for (class, expected) in [
+            ("Progman", false),
+            ("WorkerW", false),
+            ("Shell_TrayWnd", false),
+            ("Shell_SecondaryTrayWnd", false),
+            ("Game", true),
+        ] {
+            let class: Vec<u16> = class.encode_utf16().collect();
+            assert_eq!(
+                is_fullscreen(WS_POPUP, none, false, &class, SCREEN, SCREEN),
+                expected
+            );
+        }
+    }
+    #[test]
+    fn folder_refresh_preserves_paused_waiting_and_error_status() {
+        let dir = std::env::temp_dir().join(format!("stillshift-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.jpg"), b"x").unwrap();
+        let config = Config {
+            folder: dir.clone(),
+            ..Config::default()
+        };
+        let mut app = App::new(config, HWND::default());
+        app.refresh();
+        assert!(app.status().ends_with("1 images"));
+        app.pending = true;
+        app.refresh();
+        assert!(app.status().contains("waiting for fullscreen"));
+        app.config.paused = true;
+        app.refresh();
+        assert!(app.status().ends_with("paused"));
+        app.error = Some("Not enough usable images".into());
+        app.refresh();
+        assert!(app.status().contains("Not enough usable images"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        app.refresh();
+        assert!(app.status().contains("folder unavailable"));
     }
     #[test]
     fn windows_decoder_accepts_pixels_and_rejects_corrupt_or_vanished_files() {
@@ -1301,6 +1393,15 @@ mod tests {
             let factory: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
             assert!(valid_image(&factory, &good).is_ok());
+            // An unpaired surrogate is a legal NTFS name but not valid Unicode.
+            let mut name: Vec<u16> = "odd.bmp".encode_utf16().collect();
+            name.insert(0, 0xd800);
+            let odd = dir.join(OsString::from_wide(&name));
+            std::fs::copy(&good, &odd).unwrap();
+            assert_eq!(
+                undecodable(&[odd, bad.clone(), good.clone()]).unwrap(),
+                std::slice::from_ref(&bad)
+            );
             assert!(valid_image(&factory, &bad).is_err());
             std::fs::remove_file(&good).unwrap();
             assert!(valid_image(&factory, &good).is_err());

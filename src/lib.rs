@@ -83,13 +83,10 @@ impl Collection {
         self.bad
             .retain(|path, stamp| files.get(path) == Some(stamp));
         self.remaining
-            .retain(|path| files.contains_key(path) && !self.bad.contains_key(path));
+            .retain(|path| files.get(path) == self.files.get(path) && !self.bad.contains_key(path));
         // New or repaired files join the current cycle; unchanged consumed files do not.
         for (path, stamp) in &files {
-            if self.files.get(path) != Some(stamp)
-                && !self.bad.contains_key(path)
-                && !self.remaining.contains(path)
-            {
+            if self.files.get(path) != Some(stamp) && !self.bad.contains_key(path) {
                 self.remaining.push(path.clone());
             }
         }
@@ -114,9 +111,9 @@ impl Collection {
         }
         self.remaining.retain(|p| p != path);
     }
-    /// Return valid members of a plan rejected before any desktop mutation.
+    /// Return valid members of a failed plan; the next plan draws them in the same order.
     pub fn return_unapplied(&mut self, plan: Vec<PathBuf>) {
-        for path in plan {
+        for path in plan.into_iter().rev() {
             if self.files.contains_key(&path)
                 && !self.bad.contains_key(&path)
                 && !self.remaining.contains(&path)
@@ -135,7 +132,7 @@ impl Collection {
     /// At a cycle boundary deferred duplicates stay in the next bag.
     pub fn assign(&mut self, monitors: usize) -> Result<Vec<PathBuf>, String> {
         if monitors > self.available() {
-            return Err("Not enough usable images for every monitor; desktop unchanged".into());
+            return Err("Not enough usable images for every monitor".into());
         }
         let mut result = Vec::with_capacity(monitors);
         while result.len() < monitors {
@@ -160,7 +157,8 @@ impl Collection {
 pub fn supported(path: &std::path::Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         [
-            "jpg", "jpeg", "png", "bmp", "dib", "gif", "tif", "tiff", "jxr", "wdp",
+            "jpg", "jpeg", "jpe", "jfif", "png", "bmp", "gif", "tif", "tiff", "webp", "heic",
+            "heif", "avif",
         ]
         .iter()
         .any(|ext| e.eq_ignore_ascii_case(ext))
@@ -385,9 +383,11 @@ mod tests {
         let plan = c.assign(3).unwrap();
         let bad = plan[0].clone();
         c.reject(&bad);
+        let kept = plan[1..].to_vec();
         c.return_unapplied(plan);
         let next = c.assign(5).unwrap();
         assert_eq!(next.len(), 5);
+        assert_eq!(next[..2], kept);
         assert!(!next.contains(&bad));
         let mut unique = next;
         unique.sort();
@@ -402,6 +402,33 @@ mod tests {
         c.reconcile(files(8));
         let rest = c.assign(5).unwrap();
         assert!(rest.iter().all(|p| !first.contains(p)));
+    }
+    #[test]
+    fn changed_images_join_the_cycle_once() {
+        let mut c = Collection::new(5);
+        c.reconcile(files(6));
+        c.assign(2).unwrap();
+        let mut changed = files(6);
+        for stamp in changed.values_mut() {
+            stamp.length = 2;
+        }
+        c.reconcile(changed);
+        let mut cycle: Vec<_> = (0..6).flat_map(|_| c.assign(1).unwrap()).collect();
+        cycle.sort();
+        cycle.dedup();
+        assert_eq!(cycle.len(), 6);
+    }
+    #[test]
+    fn supported_extensions() {
+        for name in [
+            "a.jpg", "a.JPEG", "a.jpe", "a.jfif", "a.png", "a.bmp", "a.gif", "a.tif", "a.tiff",
+            "a.webp", "a.heic", "a.heif", "a.avif",
+        ] {
+            assert!(supported(name.as_ref()), "{name}");
+        }
+        for name in ["a.txt", "a.svg", "jpg"] {
+            assert!(!supported(name.as_ref()), "{name}");
+        }
     }
     #[test]
     fn all_bad_or_no_images_leave_plan_unchanged() {

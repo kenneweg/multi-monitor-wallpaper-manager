@@ -5,7 +5,7 @@ Stillshift puts a different wallpaper on each monitor and changes them together 
 - Native system tray menu; no web UI, runtime, service, telemetry, or application network requests.
 - Random slideshow every 60 minutes by default, with a shuffle bag and distinct images per monitor.
 - Windows handles aspect-preserving crop to fill, monitor geometry, and rendering.
-- **Ctrl + Win + R** changes all wallpapers. A registration conflict produces a visible warning.
+- **Ctrl + Win + R** changes all wallpapers. A registration conflict produces a tray notification.
 - Folder changes, monitor changes, wake, and Explorer restarts are handled by Windows events.
 - Optional fullscreen pause and launch at login. No fullscreen or folder polling.
 - Single Windows x64 executable; no administrator privileges needed.
@@ -16,17 +16,17 @@ Download `stillshift.exe` and `SHA256SUMS.txt` from [Releases](https://github.co
 
 Put the executable in a permanent local folder and launch it. Choose a wallpaper folder in the native folder picker. Use the tray icon to choose an interval, pause, advance, enable fullscreen pause, enable startup, or exit. Windows may initially place the icon in the tray overflow area.
 
-At least one usable image per attached monitor is needed. If there are fewer, Stillshift leaves the existing desktop alone and explains the problem in its tray status. Keep only one wallpaper manager active. See [safe migration and rollback](docs/migration.md).
+At least one usable image per attached monitor is needed. If the folder has fewer, Stillshift leaves the existing desktop alone and explains the problem in its tray status. Keep only one wallpaper manager active. See [safe migration and rollback](docs/migration.md).
 
 ## Behavior and limits
 
-The folder is non-recursive. JPEG, PNG, BMP/DIB, GIF (first frame), TIFF (first frame), and JPEG XR/WDP are candidates; Windows WIC must decode the image and Windows Shell must accept it. Codec availability varies. Animated wallpapers, internet downloads, and network folders are outside the scope. For predictable offline behavior, use a local drive without junctions, symbolic links, or cloud placeholders. Images larger than 32768 pixels on either axis are rejected.
+The folder is non-recursive. JPEG (`.jpg`, `.jpeg`, `.jpe`, `.jfif`), PNG, BMP, GIF (first frame), TIFF (first frame), WebP, HEIC/HEIF and AVIF are candidates; Windows WIC must decode the image and Windows Shell must accept it. WebP, HEIC and AVIF depend on codecs installed in Windows; files without a working codec are skipped. Animated wallpapers, internet downloads, and network folders are outside the scope. For predictable offline behavior, use a local drive without junctions, symbolic links, or cloud placeholders. Images larger than 32768 pixels on either axis are rejected.
 
-A corrupt or vanished image is skipped without stopping the manager. Rejected files become eligible again when their size or modification time changes. Additions join the shuffle; removals leave it. A missing folder preserves the desktop and is watched through its nearest existing parent. Notifications update the collection; the next scheduled change uses it. Monitor changes and wake trigger a debounced reassignment. Pausing defers changes; resume applies a pending reassignment.
+A corrupt or vanished image, or one Windows refuses to apply, is skipped and another image is used. Rejected files become eligible again when their size or modification time changes. Additions join the shuffle; removals leave it. A missing folder preserves the desktop and is watched through its nearest existing parent. Notifications update the collection; the next scheduled change uses it. Monitor changes and wake trigger a debounced reassignment. Pausing defers changes; resume applies a pending reassignment.
 
 All attached monitors receive one rotation request. Windows exposes sequential per-monitor calls, **not an atomic multi-monitor transition**. There can be visible skew. See [benchmarks](docs/benchmarks.md) for measurements and limitations. Mixed resolutions, rotations, DPI and arrangements are delegated to the Shell rather than recreated in custom rendering code.
 
-Fullscreen pause checks Windows notification state and visible fullscreen windows on **every monitor**, including an unfocused game. Inspection happens when a rotation is requested. A deferred rotation resumes after foreground, geometry, hide, minimize or close events; there is no periodic fullscreen scan. Borderless windows covering a monitor count as fullscreen applications. This is a conservative heuristic, rather than a game-specific detector. Manual Next and the hotkey still work while the schedule is paused; fullscreen pause defers them.
+Fullscreen pause checks Windows notification state and visible fullscreen windows on **every monitor**, including an unfocused game. Inspection happens only when a scheduled rotation is due or already deferred. A deferred rotation resumes after foreground, geometry, hide, minimize or close events; there is no periodic fullscreen scan. Borderless windows covering a monitor count as fullscreen applications; ordinary maximized windows and tool, non-activating or click-through overlays do not. This is a conservative heuristic, rather than a game-specific detector. Manual Next and the hotkey act immediately, even while the schedule is paused or a fullscreen application is visible.
 
 ## Build and test
 
