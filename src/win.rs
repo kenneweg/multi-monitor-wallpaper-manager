@@ -33,6 +33,7 @@ use windows::{
     core::{BOOL, HRESULT, Interface, PCWSTR, PWSTR, w},
 };
 
+const DRIVE_REMOTE: u32 = 4;
 const CLASS: PCWSTR = w!("Stillshift.EventWindow.v1");
 const TRAY: u32 = WM_APP + 1;
 static TASKBAR_MESSAGE: AtomicU32 = AtomicU32::new(0);
@@ -82,8 +83,7 @@ fn local_folder(path: &Path) -> Result<(), String> {
         );
     }
     let root = [s[0], b':' as u16, b'\\' as u16, 0];
-    // EXTERNAL: GetDriveTypeW returns 4 for a remote drive.
-    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == 4 {
+    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == DRIVE_REMOTE {
         return Err("Network drives are not supported".into());
     }
     for ancestor in path.ancestors() {

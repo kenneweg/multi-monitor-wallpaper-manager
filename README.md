@@ -1,6 +1,6 @@
 # Stillshift
 
-Stillshift is a multi-monitor wallpaper manager for Windows 11 that gives each monitor a different local image and changes them on a schedule.
+Stillshift is a free, open-source multi-monitor wallpaper manager for Windows 11. It gives each monitor a different local image and changes them on a schedule, as a small alternative to DisplayFusion's wallpaper features.
 
 ![Stillshift settings](docs/settings.png)
 
@@ -23,8 +23,6 @@ Downloads are unsigned, so Windows SmartScreen may warn. Check the repository UR
 
 ## Benchmarks
 
-For someone seeking a DisplayFusion alternative for wallpapers:
-
 | Metric | Stillshift 1.0.0 | DisplayFusion Pro 9.8 |
 |---|---:|---:|
 | Median private memory | 3.73 MB | ≈203.88 MB |
@@ -33,8 +31,7 @@ For someone seeking a DisplayFusion alternative for wallpapers:
 | Main executable | 0.51 MB | ≈13.44 MB |
 | Processes | 1 | 4 |
 
-Measured at different times on Windows 11 with two monitors; DisplayFusion does more than wallpapers.<br>
-Private memory was 54.7× lower; 100× was not reached. See [builds, method, exact figures and limits](docs/benchmarks.md).
+Measured at different times on the same Windows 11 PC with two monitors. DisplayFusion does much more than wallpapers. [Method and exact figures](docs/benchmarks.md).
 
 ## Folder rules
 

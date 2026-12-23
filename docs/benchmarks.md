@@ -16,7 +16,7 @@ MB means 1,000,000 bytes. Ratios divide the unrounded DisplayFusion baseline by 
 | Executable size | 0.51 MB | ≈13.44 MB (main executable) | 26.4× smaller |
 | Processes running | 1 | 4 | 3 fewer |
 
-Windows 11 x64, 2026-12-22 UTC, two monitors, the same local collection and an hourly schedule. Ordinary desktop use was permitted and activity was uncontrolled. No build or test ran during Stillshift's capture; DisplayFusion's baseline was measured earlier, at a different time, and included ordinary desktop and development activity. DisplayFusion Pro 9.8 does much more than wallpapers. Its figures combine four original processes; Stillshift's app-only figures exclude the retained DisplayFusion service.
+Both captures used the same Windows 11 x64 PC, two monitors, local collection and hourly schedule. Stillshift was measured on 2026-12-22 UTC. Ordinary desktop use was permitted and activity was uncontrolled. No build or test ran during Stillshift's capture; DisplayFusion's baseline was measured earlier, at a different time, and included ordinary desktop and development activity. DisplayFusion Pro 9.8 does much more than wallpapers. Its figures combine four original processes; Stillshift's app-only figures exclude the retained DisplayFusion service.
 
 ## Exact 1.0.0 idle counters
 
