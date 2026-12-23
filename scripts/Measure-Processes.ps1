@@ -1,4 +1,3 @@
-# Samples Windows performance counters without elevation or target-process changes.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)][string[]]$ProcessName,

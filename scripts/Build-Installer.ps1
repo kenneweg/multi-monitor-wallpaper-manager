@@ -1,4 +1,3 @@
-# Build tooling only; this script does not install or launch Stillshift.
 param(
     [string]$ExecutablePath = (Join-Path $PSScriptRoot '..\target\x86_64-pc-windows-msvc\release\stillshift.exe'),
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\dist')

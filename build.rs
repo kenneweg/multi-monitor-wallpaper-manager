@@ -5,7 +5,6 @@ fn main() {
         return;
     }
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("stillshift.res");
-    // Use the installed Windows SDK without adding a build dependency.
     let base = PathBuf::from(
         env::var_os("ProgramFiles(x86)").expect("Build on Windows with the Windows SDK"),
     )
@@ -31,6 +30,5 @@ fn main() {
         .expect("Run rc.exe");
     assert!(status.success(), "Resource compiler failed");
     println!("cargo:rustc-link-arg-bin=stillshift={}", output.display());
-    // The committed application manifest provides Common Controls v6 and PMv2 DPI.
     println!("cargo:rustc-link-arg-bin=stillshift=/MANIFEST:NO");
 }

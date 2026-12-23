@@ -1,8 +1,3 @@
-"""Deterministic SVG rasterizer/ICO packer; Python standard library only.
-All sizes are antialiased; integer-aligned frame edges remain crisp.
-Tray polygons use individually drawn size-specific coordinates.
-Run after editing the original SVG sources; no dependency enters the executable.
-"""
 import struct
 import zlib
 import xml.etree.ElementTree as ET

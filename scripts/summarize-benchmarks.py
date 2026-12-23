@@ -1,4 +1,3 @@
-"""Summarize sampler CSV; use provider timestamps for CPU percentages."""
 import csv
 import json
 import math

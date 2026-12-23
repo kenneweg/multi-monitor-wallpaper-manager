@@ -1,4 +1,3 @@
-; Build with pinned Inno Setup 6.4.3. The application remains a single native exe.
 #ifndef AppExe
   #define AppExe "..\target\x86_64-pc-windows-msvc\release\stillshift.exe"
 #endif
@@ -80,8 +79,6 @@ begin
   end;
 end;
 
-{ Silent installs also pass through this page. An existing copy keeps the startup choice
-  made in the app, whatever the previous installer run selected. }
 procedure CurPageChanged(CurPageID: Integer);
 begin
   if (CurPageID <> wpSelectTasks) or StartupInitialized then exit;
@@ -107,10 +104,8 @@ var
   ResultCode: Integer;
 begin
   if CurStep = ssPostInstall then begin
-    { One Run value also takes over the existing manual install in this location. }
     if not WizardIsTaskSelected('startup') then
       RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Stillshift');
-    { Interactive installs offer Launch; a silent upgrade restarts a running copy. }
     if WizardSilent and WasRunning then
       if not Exec(ExpandConstant('{app}\stillshift.exe'), '', ExpandConstant('{app}'), SW_SHOWNORMAL, ewNoWait, ResultCode) then
         RaiseException('Stillshift was installed but could not restart.');
@@ -119,7 +114,6 @@ end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
-  { This step follows the confirmation, so answering No leaves the app running. }
   if CurUninstallStep = usAppMutexCheck then
     if not CloseStillshift then begin
       SuppressibleMsgBox('Stillshift could not close cleanly. Exit it from the tray and retry uninstall.', mbError, MB_OK, IDOK);
@@ -127,7 +121,6 @@ begin
     end;
   if CurUninstallStep = usPostUninstall then begin
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Stillshift');
-    { Silent uninstall always retains preferences. Never delete a wallpaper folder. }
     if not UninstallSilent then
       if MsgBox('Remove your Stillshift settings too? Your wallpaper images will be kept.', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then begin
         DeleteFile(ExpandConstant('{localappdata}\Stillshift\settings.conf'));

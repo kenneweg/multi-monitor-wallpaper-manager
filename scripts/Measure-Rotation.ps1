@@ -1,5 +1,3 @@
-# This explicitly changes the desktop. Run only after backup, with Stillshift
-# running and no fullscreen application in use. Keep output outside the repo.
 param(
     [ValidateRange(1,20)][int]$Rotations = 3,
     [ValidateRange(1,120)][int]$SettleSeconds = 5,
