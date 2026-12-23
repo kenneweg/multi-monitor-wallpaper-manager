@@ -9,7 +9,7 @@ Each constraint must fit on one line and contain text after the prefix. Nested c
 
 Code-required exceptions are a shebang at the start of line 1 in Python or PowerShell, Python encoding declarations on lines 1–2, Python `# noqa: CODE` naming each suppressed rule, and PowerShell `#Requires` with Version, Modules, PSEdition or RunAsAdministrator. Rust attributes such as `#[allow(...)]`, resource compiler directives and Inno preprocessor directives are syntax, not comments. A bare `# noqa` and all other lint or tool comment directives are forbidden.
 
-Run from any directory in the Git worktree:
+Run from the repository root:
 
 ```sh
 python scripts/check-comments.py

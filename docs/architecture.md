@@ -46,7 +46,7 @@ cargo build --locked --release --target x86_64-pc-windows-msvc
 ./scripts/Build-Installer.ps1
 ```
 
-The executable is `target\x86_64-pc-windows-msvc\release\stillshift.exe`. Installer tooling pins Inno Setup 6.4.3 by version and SHA-256. Windows CI checks formatting, Clippy, tests, the release build, CLI diagnostics, manual-install takeover, running upgrades, startup choices and uninstall. Lifecycle tests require an empty disposable Windows GitHub Actions runner. Platform-independent Rust tests and the [comment policy](comment-policy.md) also run on Linux. Release tags run the checks before packaging executables and checksums.
+The executable is `target\x86_64-pc-windows-msvc\release\stillshift.exe`. Installer tooling pins Inno Setup 6.4.3 by version and SHA-256. Windows CI checks formatting, Clippy, tests, the release build, CLI diagnostics, manual-install takeover, running upgrades, startup choices and uninstall. Lifecycle tests require an empty disposable Windows GitHub Actions runner. Platform-independent Rust tests can also be run locally on Linux. Comment checks are covered by the [comment policy](comment-policy.md). Release tags run the checks before packaging executables and checksums.
 
 ## API references
 
