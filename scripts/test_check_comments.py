@@ -33,12 +33,7 @@ fn borrow<'a>(s: &'a str) -> &'a str { s }
         self.assert_forbidden('a.rs', '/// Documentation')
         self.assert_forbidden('a.rs', '//! Documentation')
         self.assert_clean('a.rs', '// EXTERNAL: Windows owns this memory.\nunsafe { f(); }')
-        self.assert_clean('a.rs', '// SAFETY: The pointer is live.\nunsafe { f(); }')
-        self.assert_forbidden('a.rs', '// SAFETY: The pointer is live.\n\nunsafe { f(); }')
-        self.assert_forbidden('a.rs', '// SAFETY: No unsafe block.\nfn f() {}')
-        self.assert_forbidden('a.rs', '// SAFETY: No unsafe block.\nlet s = "unsafe {";')
-        self.assert_forbidden('a.rs', '// SAFETY: No unsafe block.\n// unsafe {')
-        self.assert_clean('a.rs', '// SAFETY: The pointer is live.\nlet value = unsafe { f() };')
+        self.assert_clean('a.rs', '#[allow(dead_code)]\nfn f() {}')
 
     def test_powershell_strings_and_here_strings(self):
         self.assert_clean('a.ps1', '''$a = '# text'; $b = "`"# text"; $c = 'it''s # text'
@@ -56,6 +51,15 @@ Write-Output `#literal
         self.assert_forbidden('a.ps1', '#Requires whatever')
         self.assert_clean('a.ps1', '# INTERNAL: The caller owns this state.')
 
+    def test_powershell_add_type_here_string(self):
+        for command in ['Add-Type -TypeDefinition ', 'Add-Type `\n -TypeDefinition ']:
+            for comment in ['// planted', '/* planted */', '/* EXTERNAL: Unclosed\n*/']:
+                with self.subTest(command=command, comment=comment):
+                    source = command + "@'\nclass A {\n  " + comment + "\n}\n'@"
+                    self.assert_forbidden('a.ps1', source, command.count('\n') + 3)
+        self.assert_clean('a.ps1', "Add-Type -TypeDefinition @'\n// EXTERNAL: Windows owns this handle.\nclass A {}\n'@")
+        self.assert_clean('a.ps1', "$text = @'\n// literal\n'@")
+
     def test_python_tokenize_and_docstrings(self):
         self.assert_clean('a.py', '''s = "# text"\ns = """# text\nsecond line"""\n''')
         self.assert_clean('a.py', '#!/usr/bin/env python3\n# coding: utf-8\nx = 1')
@@ -63,7 +67,10 @@ Write-Output `#literal
         self.assert_forbidden('a.py', '"""Documentation"""')
         self.assert_forbidden('a.py', 'def f():\n    """Documentation"""\n    pass', 2)
         self.assert_forbidden('a.py', 'x = 1\n#!/usr/bin/env python3', 2)
-        self.assert_forbidden('a.py', '# noqa')
+        self.assert_clean('a.py', 'x = 1\ny = 2\nimport os  # noqa: F401\nimport a, b  # noqa: E401, F401')
+        for directive in ['# noqa', '# noqa:', '# noqa: F401 unused import']:
+            with self.subTest(directive=directive):
+                self.assert_forbidden('a.py', directive)
         self.assert_clean('a.py', '# EXTERNAL: A tool requires this layout.')
 
     def test_inno_sections_and_pascal(self):
@@ -99,6 +106,11 @@ next: true
         self.assert_forbidden('a.yaml', 'value: > # comment\n  text')
         self.assert_forbidden('a.yml', 'script: |\n  text\n# comment', 3)
         self.assert_clean('a.yml', '# INTERNAL: The caller selects the platform.')
+
+    def test_yaml_run_block(self):
+        self.assert_forbidden('a.yml', 'steps:\n  - run: |\n      echo a\n      # planted\n      echo b', 4)
+        self.assert_forbidden('a.yml', '  - name: a\n    run: >-\n      # planted\n', 3)
+        self.assert_clean('a.yml', 'run: |\n  echo "#a"\n  # INTERNAL: The next step reads this file.\n')
 
     def test_toml(self):
         self.assert_clean('a.toml', '''url = "https://example.org/#fragment"

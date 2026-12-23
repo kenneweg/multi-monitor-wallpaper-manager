@@ -14,6 +14,7 @@ DIRECTIVES = {
     '.py': (r'coding[:=]\s*[-\w.]+', r'-\*- coding[:=]\s*[-\w.]+ -\*-'),
     '.ps1': (r'Requires\s+-(?:Version|Modules|PSEdition|RunAsAdministrator)\b[^\r\n]*',),
 }
+NOQA = r'noqa:\s*[A-Z]+[0-9]+(?:[,\s]+[A-Z]+[0-9]+)*'
 
 
 def quoted_end(text, start, quote, escape='\\', doubled=False):
@@ -29,6 +30,15 @@ def quoted_end(text, start, quote, escape='\\', doubled=False):
         else:
             i += 1
     return len(text)
+
+
+def embedded_comments(text, start, end, markers):
+    for match in re.finditer(r'(?m)^[ \t]*(' + markers + r')([^\r\n]*)', text[start:end]):
+        body, kind = match[2].rstrip(), 'line'
+        if match[1] == '/*':
+            kind = 'block' if body.endswith('*/') else 'unclosed'
+            body = body.removesuffix('*/')
+        yield start + match.start(1), start + match.end(), body, kind
 
 
 def comments(text, language):
@@ -73,7 +83,10 @@ def comments(text, language):
             quote = text[i + 1]
             if re.match(r'@[' + quote + r'][ \t]*\r?\n', text[i:]):
                 closing = re.search(r'(?m)^' + quote + '@', text[i + 2:])
-                i = len(text) if closing is None else i + 2 + closing.end()
+                end = len(text) if closing is None else i + 2 + closing.end()
+                if re.search(r'(?i)\bAdd-Type\b(?:`\r?\n|[^\n;|])*$', text[:i]):
+                    yield from embedded_comments(text, i, end, r'//|/\*')
+                i = end
                 continue
         if language == '.toml' and text[i:i + 3] in {'"""', "'''"}:
             quote = text[i:i + 3]
@@ -98,6 +111,7 @@ def comments(text, language):
                     yield i + marker, header_end - 1, header[0][marker + 1:].rstrip('\r\n'), 'line'
                 line_start = text.rfind('\n', 0, i) + 1
                 indent = len(text[line_start:]) - len(text[line_start:].lstrip(' '))
+                is_run = re.fullmatch(r'\s*(?:-\s+)?run:\s*', text[line_start:i])
                 i = header_end
                 while i < len(text):
                     end = text.find('\n', i)
@@ -106,6 +120,8 @@ def comments(text, language):
                     if line.strip() and len(line) - len(line.lstrip(' ')) <= indent:
                         break
                     i = end
+                if is_run:
+                    yield from embedded_comments(text, header_end, i, '#')
                 continue
         line_marker = None
         block = None
@@ -187,9 +203,8 @@ def allowed(text, start, body, kind, language):
         return False
     if start == 0 and text.startswith('#!') and language in {'.py', '.ps1'}:
         return True
-    if language == '.rs' and re.fullmatch(r'SAFETY: \S.*', body):
-        next_line = text[text.find('\n', start) + 1:].split('\n', 1)[0]
-        return re.match(r'''^\s*(?:(?:let\b[^"'/;]*=|return)\s*)?unsafe\s*\{''', next_line) is not None
+    if language == '.py' and re.fullmatch(NOQA, body, re.IGNORECASE):
+        return True
     for directive in DIRECTIVES.get(language, ()):
         if re.fullmatch(directive, body, re.IGNORECASE):
             return language != '.py' or line <= 2

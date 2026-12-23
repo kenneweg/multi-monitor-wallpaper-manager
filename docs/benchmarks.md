@@ -48,7 +48,7 @@ Windows applies per-monitor wallpapers sequentially. API completion does not est
 
 ## Reproduce the method
 
-The rotation script changes wallpapers and requires explicit consent through `-AllowDesktopChanges`. Back up desktop state and close fullscreen applications before using it. Keep output outside the repository.
+The rotation script changes wallpapers. Back up desktop state and close fullscreen applications before using it. Keep output outside the repository.
 
 Run the same sampler for each process set from Windows PowerShell, allowing at least 60 seconds to settle after picker use and rotation:
 
@@ -56,7 +56,7 @@ Run the same sampler for each process set from Windows PowerShell, allowing at l
 .\scripts\Measure-Processes.ps1 -ProcessName DisplayFusion,DisplayFusionHookApp32,DisplayFusionHookApp64,DisplayFusionService -DurationSeconds 1200 -IntervalSeconds 5 -OutputDirectory "$env:TEMP\df-baseline"
 .\scripts\Measure-Processes.ps1 -ProcessName stillshift,DisplayFusionService -DurationSeconds 1200 -IntervalSeconds 5 -OutputDirectory "$env:TEMP\stillshift-baseline"
 python .\scripts\summarize-benchmarks.py "$env:TEMP\stillshift-baseline\samples.csv"
-.\scripts\Measure-Rotation.ps1 -AllowDesktopChanges -Rotations 3 -OutputPath "$env:TEMP\rotation.json"
+.\scripts\Measure-Rotation.ps1 -Rotations 3 -OutputPath "$env:TEMP\rotation.json"
 ```
 
 The sampler reads `Win32_PerfRawData_PerfProc_Process`. CPU seconds are the cumulative raw processor-time numerator divided by 10,000,000; percentages use provider timestamp deltas. **100% means one fully occupied logical core.** Private bytes are committed private memory; working set includes shared pages; private working set is its resident private subset. Keep PID identities separate across restarts. Five-second samples miss short allocation peaks. Rotation CPU stops before final COM cleanup; Windows decoding, composition and presentation may also consume resources in Explorer or DWM outside the process set. These counters do not establish total system energy, GPU cost or performance on another machine.

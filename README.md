@@ -49,4 +49,8 @@ With stable Rust, Visual Studio C++ Build Tools and the Windows SDK:
 cargo build --locked --release --target x86_64-pc-windows-msvc
 ```
 
-[Build checks and architecture](docs/architecture.md). Licensed under [MIT](LICENSE).
+[Build checks and architecture](docs/architecture.md).
+
+Stillshift is not affiliated with DisplayFusion.
+
+Licensed under [MIT](LICENSE).
