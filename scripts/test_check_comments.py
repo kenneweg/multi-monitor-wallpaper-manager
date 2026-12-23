@@ -66,6 +66,10 @@ Write-Output `#literal
         self.assert_forbidden('a.py', 'x = "#"\n# comment', 2)
         self.assert_forbidden('a.py', '"""Documentation"""')
         self.assert_forbidden('a.py', 'def f():\n    """Documentation"""\n    pass', 2)
+        for literal in ['"""prose"""', "b'prose'", "f'prose'"]:
+            with self.subTest(literal=literal):
+                self.assert_forbidden('a.py', 'x = 1\n' + literal, 2)
+        self.assert_clean('a.py', 'x = 1\nprint("text")\n')
         self.assert_forbidden('a.py', 'x = 1\n#!/usr/bin/env python3', 2)
         self.assert_clean('a.py', 'x = 1\ny = 2\nimport os  # noqa: F401\nimport a, b  # noqa: E401, F401')
         for directive in ['# noqa', '# noqa:', '# noqa: F401 unused import']:
@@ -86,6 +90,17 @@ s := 'https://example.org; { literal } (* text *) it''s';
         for comment in ['{ comment }', '(* comment *)', '// comment']:
             with self.subTest(comment=comment):
                 self.assert_forbidden('a.iss', '[Code]\n' + comment, 2)
+        for prefix in [
+            "[Setup]\nAppComments=Stillshift's installer\n[Code]\n",
+            '[Setup]\nAppComments=19" display\n[Code]\n',
+            "[Code]\ns := 'unterminated\n",
+            '[Code]\nx :=\n  [a, b];\n',
+            '[Code]\nx :=\n  [a]\n  + [b];\n',
+        ]:
+            for comment in ['{ comment }', '// comment']:
+                with self.subTest(prefix=prefix, comment=comment):
+                    self.assert_forbidden('a.iss', prefix + comment, prefix.count('\n') + 1)
+        self.assert_clean('a.iss', '[Code]\nx := 1;\n[Run]\nFilename: "{app}\\a.exe"\n')
         self.assert_forbidden('a.iss', '[Setup]\n ; section comment', 2)
         self.assert_clean('a.iss', '[Code]\n{ EXTERNAL: Inno calls this before replacement. }')
         self.assert_clean('a.iss', '; INTERNAL: This fixture uses an isolated directory.')
@@ -112,6 +127,14 @@ next: true
         self.assert_forbidden('a.yml', '  - name: a\n    run: >-\n      # planted\n', 3)
         self.assert_clean('a.yml', 'run: |\n  echo "#a"\n  # INTERNAL: The next step reads this file.\n')
 
+    def test_yaml_block_scalar_boundaries(self):
+        self.assert_forbidden('a.yml', '  - run: |\n      echo a\n    # planted\n    env:\n      A: b', 3)
+        self.assert_forbidden('a.yml', '  - text: |\n      data\n    env: b # planted', 3)
+        self.assert_forbidden('a.yml', 'text: |\n    data\n  # planted\nnext: b', 3)
+        self.assert_forbidden('a.yml', 'text: |2-\n    "data\n  data\n# planted', 4)
+        self.assert_forbidden('a.yml', 'text: |\nnext: b # planted', 2)
+        self.assert_clean('a.yml', '- |\n  # data\n- text: |2-\n      # data\n    # data\n- b')
+
     def test_toml(self):
         self.assert_clean('a.toml', '''url = "https://example.org/#fragment"
 a = '# text'
@@ -127,6 +150,10 @@ c = ''' + "'''# literal\n# literal'''" + '\n')
                 self.assert_clean('a.' + suffix, '<root url="https://example.org/#fragment" value="&lt;!-- text -->"/>')
                 self.assert_clean('a.' + suffix, '<root><![CDATA[<!-- literal -->]]></root>')
                 self.assert_forbidden('a.' + suffix, '<root>\n<!-- comment -->\n</root>', 2)
+                self.assert_forbidden('a.' + suffix, "<text>it's</text>\n<!-- comment -->", 2)
+                self.assert_forbidden('a.' + suffix, '<text>19" display</text>\n<!-- comment -->', 2)
+                self.assert_forbidden('a.' + suffix, "<?note it's data?>\n<!-- comment -->\n<a b='c'/>", 2)
+                self.assert_clean('a.' + suffix, "<root a='> <!-- literal -->' b=\"it's\"/>")
                 self.assert_clean('a.' + suffix, '<!-- EXTERNAL: The host requires this value. -->')
                 self.assert_forbidden('a.' + suffix, '<!-- EXTERNAL: A constraint.\nAnother line. -->')
 

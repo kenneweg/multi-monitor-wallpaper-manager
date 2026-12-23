@@ -14,6 +14,10 @@ DIRECTIVES = {
     '.py': (r'coding[:=]\s*[-\w.]+', r'-\*- coding[:=]\s*[-\w.]+ -\*-'),
     '.ps1': (r'Requires\s+-(?:Version|Modules|PSEdition|RunAsAdministrator)\b[^\r\n]*',),
 }
+INNO_SECTIONS = (
+    'Setup|Types|Components|Tasks|Dirs|Files|Icons|INI|InstallDelete|Languages|Messages|CustomMessages|'
+    'LangOptions|Registry|Run|UninstallDelete|UninstallRun|ISSigKeys|Code'
+)
 NOQA = r'noqa:\s*[A-Z]+[0-9]+(?:[,\s]+[A-Z]+[0-9]+)*'
 
 
@@ -50,7 +54,7 @@ def comments(text, language):
     pascal = False
     while i < len(text):
         if language == '.iss' and (i == 0 or text[i - 1] == '\n'):
-            section = re.match(r'\s*\[([^\]\n]+)\]', text[i:])
+            section = re.match(r'[ \t]*\[(' + INNO_SECTIONS + r')\][ \t]*(?:\r?\n|\Z)', text[i:], re.IGNORECASE)
             if section:
                 pascal = section[1].lower() == 'code'
         if language in {'.svg', '.manifest'}:
@@ -64,10 +68,9 @@ def comments(text, language):
                 end = len(text) if not closed else end + 3
                 yield i, end, text[i + 4:end - 3] if closed else text[i + 4:], 'block' if closed else 'unclosed'
                 i = end
-            elif text[i] in '\"\'':
-                i = quoted_end(text, i, text[i], escape='')
             else:
-                i += 1
+                tag = re.match(r'''(?s)<\?.*?\?>|<[^!?](?:"[^"]*"|'[^']*'|[^'"<>])*>''', text[i:])
+                i += len(tag[0]) if tag else 1
             continue
         if language == '.rs':
             raw = re.match(r'(?:br|cr|r)(#*)"', text[i:])
@@ -96,29 +99,40 @@ def comments(text, language):
         if is_quote and language in {'.yml', '.yaml'}:
             prefix = text[text.rfind('\n', 0, i) + 1:i]
             is_quote = re.search(r'(?:^|:\s*|[\[{},?]\s*|-\s+)[ \t]*$', prefix) is not None
+        if language == '.iss':
+            is_quote = is_quote and pascal
         if is_quote:
             escape = '`' if language == '.ps1' else '\\'
             if language == '.iss' or (text[i] == "'" and language in {'.ps1', '.toml', '.yml', '.yaml'}):
                 escape = ''
-            i = quoted_end(text, i, text[i], escape, doubled=language in {'.ps1', '.iss', '.yml', '.yaml'})
+            end = quoted_end(text, i, text[i], escape, doubled=language in {'.ps1', '.iss', '.yml', '.yaml'})
+            newline = text.find('\n', i, end) if language == '.iss' else -1
+            i = end if newline < 0 else newline
             continue
         if language in {'.yml', '.yaml'} and text[i] in '|>':
-            header = re.match(r'[|>][+-]?[1-9]?[ \t]*(?:#[^\n]*)?\r?\n', text[i:])
+            header = re.match(r'[|>][+-]?([1-9]?)[+-]?[ \t]*(?:#[^\n]*)?\r?\n', text[i:])
             if header:
                 header_end = i + len(header[0])
                 marker = header[0].find('#')
                 if marker >= 0:
                     yield i + marker, header_end - 1, header[0][marker + 1:].rstrip('\r\n'), 'line'
                 line_start = text.rfind('\n', 0, i) + 1
-                indent = len(text[line_start:]) - len(text[line_start:].lstrip(' '))
-                is_run = re.fullmatch(r'\s*(?:-\s+)?run:\s*', text[line_start:i])
+                prefix = text[line_start:i]
+                lead = re.match(r' *(?:- +)*', prefix)[0]
+                parent = lead.rfind('-') if lead == prefix and '-' in lead else len(lead)
+                indent = parent + int(header[1]) if header[1] else None
+                is_run = re.fullmatch(r'\s*(?:-\s+)?run:\s*', prefix)
                 i = header_end
                 while i < len(text):
                     end = text.find('\n', i)
                     end = len(text) if end < 0 else end + 1
                     line = text[i:end]
-                    if line.strip() and len(line) - len(line.lstrip(' ')) <= indent:
-                        break
+                    if line.strip():
+                        column = len(line) - len(line.lstrip(' '))
+                        if indent is None:
+                            indent = max(column, parent + 1)
+                        if column < indent:
+                            break
                     i = end
                 if is_run:
                     yield from embedded_comments(text, header_end, i, '#')
@@ -182,10 +196,10 @@ def python_comments(text):
             yield offsets[token.start[0] - 1] + token.start[1], offsets[token.end[0] - 1] + token.end[1], token.string[1:], 'line'
     tree = ast.parse(text)
     for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
-            first = node.body[0]
-            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
-                yield offsets[first.lineno - 1] + first.col_offset, offsets[first.end_lineno - 1] + first.end_col_offset, first.value.value, 'docstring'
+        if isinstance(node, ast.Expr):
+            value = node.value
+            if isinstance(value, ast.JoinedStr) or isinstance(value, ast.Constant) and isinstance(value.value, (str, bytes)):
+                yield offsets[node.lineno - 1] + node.col_offset, offsets[node.end_lineno - 1] + node.end_col_offset, '', 'docstring'
 
 
 def allowed(text, start, body, kind, language):
