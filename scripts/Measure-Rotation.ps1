@@ -1,11 +1,11 @@
-# This explicitly changes the desktop. Run only after backup, with Stillshift
-# running and no fullscreen application in use. Keep output outside the repo.
 param(
+    [switch]$AllowDesktopChanges,
     [ValidateRange(1,20)][int]$Rotations = 3,
     [ValidateRange(1,120)][int]$SettleSeconds = 5,
     [Parameter(Mandatory=$true)][string]$OutputPath
 )
 $ErrorActionPreference = 'Stop'
+if (!$AllowDesktopChanges) { throw 'Rotation measurement changes wallpapers; pass -AllowDesktopChanges after backing up desktop state and closing fullscreen applications' }
 Add-Type -TypeDefinition @'
 using System;
 using System.Text;

@@ -1,4 +1,3 @@
-//! Win32 boundary. All UI and handles belong to the message-loop thread.
 #![allow(unsafe_op_in_unsafe_fn)]
 use std::{
     ffi::{OsStr, OsString},
@@ -47,8 +46,7 @@ const THEME_EVENT: u32 = 1 << 10;
 const PICKER_DATA: usize = 0x53535031;
 const MAX_PICKER_REPLY: usize = 131072;
 static PICKER_REPLY: Mutex<Option<Vec<u8>>> = Mutex::new(None);
-/// Window procedure and hook callbacks only record events here. Nested modal loops
-/// dispatch to the same procedure, so the main loop still sees them afterwards.
+// INTERNAL: Callbacks record events for the main loop because native modal loops can reenter them.
 static EVENTS: AtomicU32 = AtomicU32::new(0);
 const NEXT_EVENT: u32 = 1;
 const DISPLAY_EVENT: u32 = 1 << 1;
@@ -58,7 +56,7 @@ const RECONCILE_EVENT: u32 = 1 << 4;
 const WINDOW_EVENT: u32 = 1 << 5;
 const FULLSCREEN_EVENT: u32 = 1 << 6;
 const TRAY_EVENT: u32 = 1 << 7;
-/// The message wait takes at most 63 handles, including the picker and settings helpers.
+// EXTERNAL: Windows message waits allow 63 handles including the picker and settings helpers.
 const MAX_WATCHES: usize = 60;
 const ROTATE_TIMER: usize = 1;
 const RECONCILE_TIMER: usize = 2;
@@ -84,12 +82,10 @@ fn local_folder(path: &Path) -> Result<(), String> {
         );
     }
     let root = [s[0], b':' as u16, b'\\' as u16, 0];
-    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == 4
-    /* DRIVE_REMOTE */
-    {
+    // EXTERNAL: GetDriveTypeW returns 4 for a remote drive.
+    if unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) } == 4 {
         return Err("Network drives are not supported".into());
     }
-    // Reject reparse points so a local-looking path cannot silently access a network target.
     for ancestor in path.ancestors() {
         if let Ok(meta) = std::fs::symlink_metadata(ancestor) {
             use std::os::windows::fs::MetadataExt;
@@ -100,7 +96,6 @@ fn local_folder(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-/// Validate a folder the user is setting now; stored folders may be absent for a while.
 fn new_folder(path: &Path) -> Result<(), String> {
     local_folder(path).map_err(|e| format!("{e}: {}", path.display()))?;
     if !path.is_dir() {
@@ -111,8 +106,6 @@ fn new_folder(path: &Path) -> Result<(), String> {
     }
     Ok(())
 }
-/// Merge spellings of one folder. A stored folder that is no longer acceptable stays
-/// unchanged; scan_local refuses it, so its monitors use the default.
 fn normalize_config(config: &mut Config) {
     let mut aliases = std::collections::BTreeMap::<String, PathBuf>::new();
     for path in std::iter::once(&mut config.folder)
@@ -139,10 +132,8 @@ fn scan_local(
     scan(folder).map_err(err)
 }
 struct SettingsRequest {
-    /// The settings the editor started from, to tell its changes from newer ones.
     snapshot: Config,
     edited: Config,
-    /// Only present when the user changed the startup checkbox.
     startup: Option<bool>,
 }
 fn encode_settings_request(token: u64, request: &SettingsRequest) -> Result<Vec<u8>, String> {
@@ -209,15 +200,13 @@ fn notify(text: &str) {
             MB_OK | MB_ICONINFORMATION,
         );
     }
-    // Tray clicks made while the box was open must not open the menu afterwards.
     EVENTS.fetch_and(!TRAY_EVENT, Ordering::Relaxed);
 }
 pub fn fatal(text: &str) {
-    // Explicit report mode must stay non-interactive, including startup errors.
     let mut args = std::env::args_os();
     while let Some(arg) = args.next() {
         if arg == "--picker-child" || arg == "--settings-child" {
-            return; // The resident reports helper failures; never leave an orphan error dialog.
+            return;
         }
         if arg == "--report" {
             if let Some(path) = args.next() {
@@ -251,8 +240,7 @@ struct Watch {
 impl Watch {
     fn new(folder: &Path) -> Self {
         let mut paths = Vec::new();
-        // Watch the nearest existing ancestor too: deleting/renaming the folder itself
-        // does not signal a notification on its own contents.
+        // EXTERNAL: Directory content notifications do not report deletion or renaming of the watched directory.
         if folder.is_dir() {
             paths.push((
                 folder,
@@ -300,7 +288,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
                 && data.cbData >= 9
                 && !data.lpData.is_null()
             {
-                // WM_COPYDATA memory belongs to the sender and expires on return.
+                // EXTERNAL: WM_COPYDATA memory belongs to the sender and expires when the callback returns.
                 let bytes =
                     std::slice::from_raw_parts(data.lpData.cast::<u8>(), data.cbData as usize);
                 if let Ok(mut reply) = PICKER_REPLY.lock() {
@@ -314,7 +302,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
             record(SETTINGS_EVENT);
             LRESULT(0)
         }
-        // Wallpaper calls broadcast this message too; only a theme change names this area.
         WM_SETTINGCHANGE => {
             if lp.0 != 0
                 && PCWSTR(lp.0 as *const u16).as_wide() == w!("ImmersiveColorSet").as_wide()
@@ -339,7 +326,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, message: u32, wp: WPARAM, lp: LPAR
             record(NEXT_EVENT);
             LRESULT(0)
         }
-        // The shell may send this instead of posting it, so it cannot rely on the message loop.
+        // EXTERNAL: The Shell can send this callback synchronously, bypassing the message loop.
         TRAY => {
             if matches!(lp.0 as u32, WM_RBUTTONUP | WM_CONTEXTMENU | WM_LBUTTONUP) {
                 record(TRAY_EVENT);
@@ -490,7 +477,6 @@ fn bounds(r: RECT) -> Bounds {
         bottom: r.bottom,
     }
 }
-/// Classify a visible top-level window from its attributes alone.
 fn is_fullscreen(
     style: WINDOW_STYLE,
     ex_style: WINDOW_EX_STYLE,
@@ -560,7 +546,6 @@ unsafe extern "system" fn fullscreen_window(hwnd: HWND, parameter: LPARAM) -> BO
             bounds(monitor.rcMonitor),
         )
     {
-        // EnumWindows is synchronous; parameter points to the caller's live bool.
         *(parameter.0 as *mut bool) = true;
         return BOOL(0);
     }
@@ -573,19 +558,16 @@ fn fullscreen() -> bool {
         }) {
             return true;
         }
-        // Notification suitability alone can accept notifications while an unfocused
-        // fullscreen game remains visible on a different monitor.
         let mut found = false;
         let result = EnumWindows(
             Some(fullscreen_window),
             LPARAM((&mut found as *mut bool) as isize),
         );
-        found || result.is_err() // A failed inspection conservatively defers a rotation.
+        found || result.is_err()
     }
 }
 
 fn startup(enable: bool) -> Result<(), String> {
-    // Resolve and allocate the startup value before opening a registry handle.
     let value = if enable {
         Some(wide(format!(
             "\"{}\"",
@@ -781,7 +763,6 @@ fn menu(hwnd: HWND, config: &Config, status: &str) -> u32 {
     }
 }
 
-/// COM interfaces and temporary decoder buffers are scoped to an operation.
 struct Com;
 impl Com {
     unsafe fn new() -> Result<Self, String> {
@@ -819,7 +800,7 @@ unsafe fn desktop() -> Result<IDesktopWallpaper, String> {
     CoCreateInstance(&DesktopWallpaper, None, CLSCTX_ALL).map_err(err)
 }
 unsafe fn attached_rect(wall: &IDesktopWallpaper, id: PCWSTR) -> Option<RECT> {
-    // The generated wrapper accepts S_FALSE; use the vtable to retain its meaning.
+    // EXTERNAL: The generated wrapper erases S_FALSE; the vtable preserves detached-monitor detection.
     let mut rect = RECT::default();
     let hr = (Interface::vtable(wall).GetMonitorRECT)(Interface::as_raw(wall), id, &mut rect);
     (hr == S_OK && rect.right > rect.left && rect.bottom > rect.top).then_some(rect)
@@ -953,7 +934,6 @@ impl Picker {
             .arg(token.to_string())
             .spawn()
             .map_err(err)?;
-        // The tray click grants foreground permission; pass it only to our helper.
         unsafe {
             let _ = AllowSetForegroundWindow(child.id());
         }
@@ -965,14 +945,12 @@ impl Picker {
 }
 impl Drop for Picker {
     fn drop(&mut self) {
-        // Resident exit must not leave a detached picker or a zombie process.
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
 unsafe fn picker_child(owner: HWND, token: u64) -> Result<(), String> {
-    // No owner window: a modal child must not disable the resident's message window.
     let data = encode_picker_reply(token, choose_folder(None));
     if data.len() > MAX_PICKER_REPLY {
         return Err("Folder picker response too large".into());
@@ -1077,8 +1055,6 @@ unsafe fn unusable(paths: &[PathBuf]) -> Result<Vec<Unusable>, String> {
         .collect())
 }
 fn folder_identity(path: &Path) -> String {
-    // Backup semantics opens directories. Sharing all access avoids interfering with
-    // folder changes.
     let handle = unsafe {
         CreateFileW(
             PCWSTR(wide(path).as_ptr()),
@@ -1110,7 +1086,6 @@ fn resolution(rect: RECT) -> Resolution {
     }
 }
 unsafe fn friendly_monitor(id: &str) -> String {
-    // Prefer the EDID/display-config name rather than the generic PnP label.
     let (mut path_count, mut mode_count) = (0, 0);
     if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count).is_ok()
     {
@@ -1225,7 +1200,6 @@ unsafe fn set_position(fit: Fit) -> Result<(), String> {
     let _com = Com::new()?;
     desktop()?.SetPosition(position(fit)).map_err(err)
 }
-/// Return benchmark details and the override folders that fell back to the default.
 unsafe fn apply(
     config: &Config,
     folders: &mut Folders,
@@ -1253,7 +1227,6 @@ unsafe fn apply(
             let start = start.get_or_insert_with(Instant::now);
             let id = monitors[index].0.id();
             if let Err(e) = wall.SetWallpaper(id, PCWSTR(wide(path).as_ptr())) {
-                // Blame the image only while its monitor is still attached.
                 return if attached_rect(&wall, id).is_some() {
                     Ok(Some(err(e)))
                 } else {
@@ -1291,10 +1264,7 @@ unsafe fn apply(
 struct App {
     config: Config,
     folders: Folders,
-    /// Monitors found by the last requested rotation, even a deferred one.
     targets: Targets,
-    /// Override folders replaced by the default in the last rotation, one entry per
-    /// monitor, with the usable images each still had.
     fallbacks: Vec<(PathBuf, usize)>,
     settings: Option<Picker>,
     watch: Watch,
@@ -1335,7 +1305,6 @@ impl App {
     }
     fn status(&self) -> String {
         let images: usize = self.folders.bags.values().map(Collection::available).sum();
-        // A removed or recovered override no longer counts, even before the next rotation.
         let fallbacks = self
             .fallbacks
             .iter()
@@ -1363,7 +1332,6 @@ impl App {
             format!("Stillshift — {images} images")
         }
     }
-    /// Benchmark details go only to the hidden window title, never the tray.
     fn show(&self, diagnostic: &str) {
         let status = self.status();
         let title = if diagnostic.is_empty() {
@@ -1381,7 +1349,6 @@ impl App {
             self.add_icon();
         }
     }
-    /// The shell may not be ready; TaskbarCreated and later status changes retry.
     fn add_icon(&self) {
         let warning = if self.hotkey {
             ""
@@ -1421,7 +1388,6 @@ impl App {
             if folder == self.config.folder {
                 self.folder_unavailable = files.is_err();
             }
-            // Watching must not reach a network or reparse target that scanning refuses.
             if local_folder(&folder).is_ok() && self.watch.handles.len() < MAX_WATCHES {
                 self.watch.handles.extend(Watch::new(&folder).handles);
                 self.watch.handles.truncate(MAX_WATCHES);
@@ -1466,7 +1432,6 @@ impl App {
         }
         Ok(String::new())
     }
-    /// Return benchmark details, or an empty string when the rotation is deferred.
     fn try_rotate(&mut self, manual: bool) -> Result<String, String> {
         if self.config.paused && !manual {
             return self.defer();
@@ -1476,7 +1441,6 @@ impl App {
                 self.pending = false;
                 self.hooks = hooks(true)?;
             }
-            // Close the inspection/subscription race without periodic retry polling.
             if fullscreen() {
                 return self.defer();
             }
@@ -1538,7 +1502,6 @@ impl App {
                 self.show("");
             }
         }
-        // rotate() keeps its own failure in the status.
         if events & NEXT_EVENT != 0 {
             let _ = self.next();
         } else if due {
@@ -1635,8 +1598,6 @@ impl App {
         }
         Ok(())
     }
-    /// Take over saved settings, changing wallpapers only for new folders or rules, or
-    /// for a rotation that fullscreen pause no longer defers.
     fn adopt(&mut self, config: Config) -> Result<(), String> {
         let old = std::mem::replace(&mut self.config, config);
         let new_folders = !self.config.same_folders(&old);
@@ -1645,7 +1606,6 @@ impl App {
         }
         let resume = self.pending && !self.config.paused && !self.config.fullscreen_pause;
         let timer = if new_folders || resume {
-            // rotate() re-arms the timer and keeps its own failure in the status.
             let _ = self.rotate(false);
             Ok(())
         } else if self.config.minutes != old.minutes {
@@ -1696,7 +1656,6 @@ impl App {
             self.adopt(config)
         })();
         unsafe {
-            // Same-process temporary sender: the dialog copies this text before returning.
             let mut text = wide(result.as_ref().err().map(String::as_str).unwrap_or(""));
             text.insert(0, u16::from(saved));
             let packet = COPYDATASTRUCT {
@@ -1748,8 +1707,6 @@ fn seed() -> u64 {
         ^ std::process::id() as u64
 }
 
-/// Decode every configured image. An unreadable override is empty, but an unreadable
-/// default folder is an error when a monitor needs it.
 fn decode_folders(
     config: &Config,
     targets: &[(String, Resolution)],
@@ -1869,7 +1826,6 @@ pub fn run() -> Result<(), String> {
         let targets = unsafe { attached_targets() }?;
         let (mut folders, rejected) = decode_folders(&config, &targets)?;
         let mut plan = Vec::new();
-        // Every image was decoded above.
         let fallbacks = assign_wallpapers(
             &config,
             &mut folders,
@@ -1895,7 +1851,6 @@ pub fn run() -> Result<(), String> {
         }
         return Ok(());
     }
-    // Acquire before any settings/startup mutation.
     let instance =
         unsafe { CreateMutexW(None, false, w!("Local\\Stillshift.Instance.v1")).map_err(err)? };
     let _instance = Handle(instance);
@@ -1979,7 +1934,7 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
         if !running {
             break;
         }
-        // Sent messages and hook callbacks run inside PeekMessage, so check before waiting.
+        // EXTERNAL: PeekMessage dispatches sent messages and hook callbacks before returning.
         let events = EVENTS.swap(0, Ordering::Relaxed);
         if events != 0 {
             app.handle(events);
@@ -1990,7 +1945,6 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
                     Ok(false) => break,
                     Err(e) => notify(&e),
                 }
-                // Clicks made while the menu or its dialogs were open must not reopen it.
                 EVENTS.fetch_and(!TRAY_EVENT, Ordering::Relaxed);
             }
             continue;
@@ -2010,7 +1964,6 @@ unsafe fn run_loop(config: Config) -> Result<(), String> {
         }
         let index = wait.0 as usize;
         if index < folder_handles {
-            // Rebuild watches after debounce; rearm now to avoid a busy wait.
             if FindNextChangeNotification(app.watch.handles[index].0).is_err() {
                 app.watch.handles.clear();
             }
@@ -2298,7 +2251,6 @@ mod tests {
     }
     #[test]
     fn tray_clicks_sent_to_the_window_procedure_are_recorded() {
-        // The shell may send the callback, bypassing the message loop.
         let recorded = |mouse: u32| unsafe {
             EVENTS.fetch_and(!TRAY_EVENT, Ordering::Relaxed);
             wndproc(HWND::default(), TRAY, WPARAM(1), LPARAM(mouse as isize));
@@ -2469,7 +2421,6 @@ mod tests {
     fn windows_decoder_accepts_pixels_and_rejects_corrupt_or_vanished_files() {
         let dir = std::env::temp_dir().join(format!("stillshift-wic-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // An original 1x1 24-bit uncompressed BMP (one blue pixel, padded row).
         let mut bmp = vec![0u8; 58];
         bmp[0..2].copy_from_slice(b"BM");
         bmp[2..6].copy_from_slice(&58u32.to_le_bytes());
@@ -2489,7 +2440,6 @@ mod tests {
             let factory: IWICImagingFactory =
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
             assert!(valid_image(&factory, &good).is_ok());
-            // An unpaired surrogate is a legal NTFS name but not valid Unicode.
             let mut name: Vec<u16> = "odd.bmp".encode_utf16().collect();
             name.insert(0, 0xd800);
             let odd = dir.join(OsString::from_wide(&name));

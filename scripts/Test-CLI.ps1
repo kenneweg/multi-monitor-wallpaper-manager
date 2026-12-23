@@ -1,4 +1,3 @@
-# Read-only executable integration checks: no wallpaper, focus, input or startup change.
 param([Parameter(Mandatory=$true)][string]$ExecutablePath)
 $ErrorActionPreference = 'Stop'
 $exe = (Resolve-Path -LiteralPath $ExecutablePath).Path

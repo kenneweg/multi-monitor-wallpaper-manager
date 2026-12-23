@@ -1,0 +1,167 @@
+import importlib.util
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SPEC = importlib.util.spec_from_file_location('check_comments', Path(__file__).with_name('check-comments.py'))
+checker = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(checker)
+
+
+class CommentPolicyTests(unittest.TestCase):
+    def assert_clean(self, path, source):
+        self.assertEqual(checker.check(path, source), [])
+
+    def assert_forbidden(self, path, source, line=1):
+        errors = checker.check(path, source)
+        self.assertTrue(errors)
+        self.assertEqual(errors[0][0], line)
+
+    def test_rust_literals_and_lifetimes(self):
+        self.assert_clean('a.rs', '''let url = "https://example.org";
+let escaped = "\\\"//";
+let raw = r###"/* // " #"###;
+let bytes = br#"//"#;
+let ch = '/'; let quote = '\\''; let byte = b'/';
+fn borrow<'a>(s: &'a str) -> &'a str { s }
+''')
+        self.assert_forbidden('a.rs', 'let s = r#"//"#; // forbidden')
+        self.assert_forbidden('a.rs', '/* nested /* comment */ still comment */')
+        self.assert_forbidden('a.rs', '/// Documentation')
+        self.assert_forbidden('a.rs', '//! Documentation')
+        self.assert_clean('a.rs', '// EXTERNAL: Windows owns this memory.\nunsafe { f(); }')
+        self.assert_clean('a.rs', '// SAFETY: The pointer is live.\nunsafe { f(); }')
+        self.assert_forbidden('a.rs', '// SAFETY: The pointer is live.\n\nunsafe { f(); }')
+        self.assert_forbidden('a.rs', '// SAFETY: No unsafe block.\nfn f() {}')
+        self.assert_forbidden('a.rs', '// SAFETY: No unsafe block.\nlet s = "unsafe {";')
+        self.assert_forbidden('a.rs', '// SAFETY: No unsafe block.\n// unsafe {')
+        self.assert_clean('a.rs', '// SAFETY: The pointer is live.\nlet value = unsafe { f() };')
+
+    def test_powershell_strings_and_here_strings(self):
+        self.assert_clean('a.ps1', '''$a = '# text'; $b = "`"# text"; $c = 'it''s # text'
+$a = @'
+# literal
+'@
+$b = @"
+<# literal #>
+"@
+Write-Output `#literal
+#Requires -Version 5.1
+''')
+        self.assert_forbidden('a.ps1', "$a = '# literal' # comment")
+        self.assert_forbidden('a.ps1', '<# comment #>')
+        self.assert_forbidden('a.ps1', '#Requires whatever')
+        self.assert_clean('a.ps1', '# INTERNAL: The caller owns this state.')
+
+    def test_python_tokenize_and_docstrings(self):
+        self.assert_clean('a.py', '''s = "# text"\ns = """# text\nsecond line"""\n''')
+        self.assert_clean('a.py', '#!/usr/bin/env python3\n# coding: utf-8\nx = 1')
+        self.assert_forbidden('a.py', 'x = "#"\n# comment', 2)
+        self.assert_forbidden('a.py', '"""Documentation"""')
+        self.assert_forbidden('a.py', 'def f():\n    """Documentation"""\n    pass', 2)
+        self.assert_forbidden('a.py', 'x = 1\n#!/usr/bin/env python3', 2)
+        self.assert_forbidden('a.py', '# noqa')
+        self.assert_clean('a.py', '# EXTERNAL: A tool requires this layout.')
+
+    def test_inno_sections_and_pascal(self):
+        self.assert_clean('a.iss', '''#define AppExe "path"
+[Setup]
+AppId={{ABC}
+URL=https://example.org
+[Files]
+Source: "{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+[Code]
+s := 'https://example.org; { literal } (* text *) it''s';
+''')
+        for comment in ['{ comment }', '(* comment *)', '// comment']:
+            with self.subTest(comment=comment):
+                self.assert_forbidden('a.iss', '[Code]\n' + comment, 2)
+        self.assert_forbidden('a.iss', '[Setup]\n ; section comment', 2)
+        self.assert_clean('a.iss', '[Code]\n{ EXTERNAL: Inno calls this before replacement. }')
+        self.assert_clean('a.iss', '; INTERNAL: This fixture uses an isolated directory.')
+
+    def test_yaml(self):
+        self.assert_clean('a.yml', '''url: https://example.org/#fragment
+value: '# text'
+quoted: "escaped \\"# text"
+script: |
+  # literal YAML data
+  echo '# data'
+next: true
+''')
+        self.assert_clean('a.yml', '{"key":"literal # data"}')
+        self.assert_forbidden('a.yml', 'value: "# data" # comment')
+        self.assert_forbidden('a.yml', "value: it's plain # comment")
+        self.assert_forbidden('a.yml', 'run: echo "text" # comment')
+        self.assert_forbidden('a.yaml', 'value: > # comment\n  text')
+        self.assert_forbidden('a.yml', 'script: |\n  text\n# comment', 3)
+        self.assert_clean('a.yml', '# INTERNAL: The caller selects the platform.')
+
+    def test_toml(self):
+        self.assert_clean('a.toml', '''url = "https://example.org/#fragment"
+a = '# text'
+b = """# multiline
+# literal"""
+c = ''' + "'''# literal\n# literal'''" + '\n')
+        self.assert_forbidden('a.toml', 'a = "# data" # comment')
+        self.assert_clean('a.toml', '# EXTERNAL: The tool requires this target.')
+
+    def test_xml(self):
+        for suffix in ['svg', 'manifest']:
+            with self.subTest(suffix=suffix):
+                self.assert_clean('a.' + suffix, '<root url="https://example.org/#fragment" value="&lt;!-- text -->"/>')
+                self.assert_clean('a.' + suffix, '<root><![CDATA[<!-- literal -->]]></root>')
+                self.assert_forbidden('a.' + suffix, '<root>\n<!-- comment -->\n</root>', 2)
+                self.assert_clean('a.' + suffix, '<!-- EXTERNAL: The host requires this value. -->')
+                self.assert_forbidden('a.' + suffix, '<!-- EXTERNAL: A constraint.\nAnother line. -->')
+
+    def test_rc(self):
+        self.assert_clean('a.rc', '#include <windows.h>\nVALUE "URL", "https://example.org"')
+        self.assert_forbidden('a.rc', '/* comment */')
+        self.assert_forbidden('a.rc', '// comment')
+        self.assert_clean('a.rc', '// EXTERNAL: Windows reads this resource.')
+
+    def test_gitignore(self):
+        self.assert_clean('.gitignore', '/target/\nfile#name\n\\#literal\n')
+        self.assert_forbidden('.gitignore', '# comment')
+        self.assert_clean('.gitignore', '# INTERNAL: Generated files stay local.')
+
+    def test_policy_labels_require_text_and_single_line(self):
+        for source in ['// EXTERNAL:', '// INTERNAL: ', '/* EXTERNAL: text\n */', '/* INTERNAL: text /* nested */ */', '/* EXTERNAL: Unclosed comment']:
+            with self.subTest(source=source):
+                self.assert_forbidden('a.rs', source)
+
+    def test_unknown_type_and_exemptions(self):
+        with self.assertRaises(ValueError):
+            checker.check('new.js', '// comment')
+        for path in ['README.md', 'LICENSE', 'Cargo.lock', 'image.png', 'icon.ico']:
+            self.assertIsNone(checker.language_for(path))
+
+    def test_cli_rejects_planted_comment_and_unknown_tracked_file(self):
+        script = Path(checker.__file__).resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(['git', 'init', '-q', directory], check=True)
+            source = root / 'main.rs'
+            source.write_text('fn main() {}\n')
+            subprocess.run(['git', 'add', 'main.rs'], cwd=root, check=True)
+            def run_check():
+                return subprocess.run([sys.executable, str(script)], cwd=root, capture_output=True, text=True)
+            self.assertEqual(run_check().returncode, 0)
+            source.write_text('fn main() {}\n// planted comment\n')
+            result = run_check()
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('main.rs:2:', result.stdout)
+            source.write_text('fn main() {}\n')
+            (root / 'new.js').write_text('const value = 1;\n')
+            subprocess.run(['git', 'add', 'new.js'], cwd=root, check=True)
+            result = run_check()
+            self.assertEqual(result.returncode, 1)
+            self.assertIn('new.js:1: unknown file type', result.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

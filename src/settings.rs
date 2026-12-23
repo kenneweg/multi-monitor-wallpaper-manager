@@ -1,4 +1,3 @@
-//! Short-lived native settings editor. Only the resident writes preferences.
 use super::*;
 use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, ICC_STANDARD_CLASSES, INITCOMMONCONTROLSEX};
 
@@ -21,9 +20,7 @@ const APPLY: u16 = 113;
 const STATUS: u16 = 114;
 const STYLE: WINDOW_STYLE =
     WINDOW_STYLE(WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0);
-/// Logical size of the client area laid out by `init`.
 const CONTENT: (i32, i32) = (660, 528);
-/// SS_NOPREFIX | SS_EDITCONTROL: show paths literally and wrap long ones.
 const STATUS_STYLE: u32 = 0x2080;
 
 struct Control {
@@ -34,7 +31,6 @@ struct Editor {
     owner: HWND,
     token: u64,
     hwnd: HWND,
-    /// Values last loaded or applied; anything different is a user change.
     snapshot: Config,
     startup: bool,
     config: Config,
@@ -43,9 +39,7 @@ struct Editor {
     controls: Vec<Control>,
     font: HFONT,
     close_after_apply: bool,
-    /// Rule fields as last filled in by the editor itself; anything else is a user edit.
     rule_fields: (isize, String, String),
-    /// Settings sent to the resident and not yet answered.
     applying: Option<(Config, bool)>,
 }
 #[derive(Clone)]
@@ -261,7 +255,6 @@ impl Editor {
         let _ = SetFocus(Some(self.get(DEFAULT_FOLDER)));
         Ok(())
     }
-    /// Size and scale the window for its monitor, keeping every control on screen.
     unsafe fn place(&mut self) -> Result<(), String> {
         let dpi = GetDpiForWindow(self.hwnd);
         let mut frame = RECT::default();
@@ -564,7 +557,6 @@ impl Editor {
 }
 enum UiEvent {
     Command(u16, u16),
-    /// Whether the settings were saved, and an error to show.
     Applied(bool, String),
     Dpi,
     Close,
@@ -591,7 +583,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         String::from_utf16_lossy(&text[1..text.len() - 1]),
                     ));
                 }
-                // Sent messages can run inside GetMessage without making it return.
+                // EXTERNAL: GetMessage can dispatch sent messages without returning to the editor loop.
                 let _ = PostMessageW(Some(hwnd), UI_WAKE, WPARAM(0), LPARAM(0));
                 return LRESULT(1);
             }
@@ -603,7 +595,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             PostQuitMessage(0);
             return LRESULT(0);
         }
-        // IsDialogMessage uses the standard dialog default-button contract.
         DM_GETDEFID => return LRESULT(0x534b0000 | IDOK.0 as isize),
         _ => None,
     };
@@ -618,7 +609,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 pub(super) unsafe fn run(owner: HWND, token: u64, hotkey: bool) -> Result<(), String> {
-    // Resolve in the temporary editor only: the resident need not map comctl32.
     let controls =
         LoadLibraryExW(w!("comctl32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).map_err(err)?;
     let init = GetProcAddress(controls, windows::core::s!("InitCommonControlsEx"))
@@ -638,7 +628,6 @@ pub(super) unsafe fn run(owner: HWND, token: u64, hotkey: bool) -> Result<(), St
         for (id, rect) in monitors(&wall)? {
             let id = id.path().to_string_lossy().to_string();
             let name = format!("{} — {}", friendly_monitor(&id), resolution(rect).name());
-            // Include ordinal to distinguish two identical panels without exposing paths.
             names.push((id, format!("{}: {name}", names.len() + 1)));
         }
     }
@@ -812,7 +801,6 @@ mod tests {
             editor.command(SCOPE, CBN_SELCHANGE as u16).unwrap();
             assert_eq!(editor.text(TARGET), "");
             assert_eq!(editor.text(RULE_FOLDER), "");
-            // The fixture has no interval field, so apply stops there once rules are accepted.
             let accepted = "Interval must be 1..10080 minutes";
             assert_eq!(editor.apply(true).unwrap_err(), accepted);
             assert!(editor.config.resolutions.is_empty());

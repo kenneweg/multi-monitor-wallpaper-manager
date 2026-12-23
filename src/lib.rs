@@ -1,4 +1,3 @@
-//! Platform-independent configuration, folder reconciliation and shuffle policy.
 use std::{collections::BTreeMap, path::PathBuf, time::SystemTime};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,7 +100,6 @@ impl Config {
         }
         Ok(result)
     }
-    /// Disconnected monitor rules remain in this map; enumeration never removes them.
     pub fn folder_for(&self, monitor: &str, resolution: Resolution) -> &std::path::Path {
         self.monitors
             .get(monitor)
@@ -114,8 +112,6 @@ impl Config {
             .chain(self.monitors.values())
             .chain(self.resolutions.values())
     }
-    /// Apply only what an editor changed since its snapshot, and list newly set folders.
-    /// Pausing is not editable there, so it always keeps its current value.
     pub fn merge(&self, snapshot: &Self, edited: Self) -> Result<(Self, Vec<PathBuf>), String> {
         let mut changed = Vec::new();
         let mut merged = self.clone();
@@ -212,7 +208,6 @@ impl Resolution {
         format!("{}x{}", self.width, self.height)
     }
 }
-// Encode identifiers rather than treating '=' or line breaks inside a device path as settings syntax.
 fn encode_key(value: &str) -> String {
     value
         .as_bytes()
@@ -261,7 +256,6 @@ impl Collection {
             .retain(|path, stamp| files.get(path) == Some(stamp));
         self.remaining
             .retain(|path| files.get(path) == self.files.get(path) && !self.bad.contains_key(path));
-        // New or repaired files join the current cycle; unchanged consumed files do not.
         for (path, stamp) in &files {
             if self.files.get(path) != Some(stamp) && !self.bad.contains_key(path) {
                 self.remaining.push(path.clone());
@@ -272,7 +266,6 @@ impl Collection {
     }
     fn shuffle(&mut self) {
         for i in (1..self.remaining.len()).rev() {
-            // SplitMix64: shuffle randomness, never used for security.
             self.random = self.random.wrapping_add(0x9e3779b97f4a7c15);
             let mut z = self.random;
             z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
@@ -288,11 +281,9 @@ impl Collection {
         }
         self.remaining.retain(|p| p != path);
     }
-    /// Make a rejected image eligible again from the next cycle.
     pub fn release(&mut self, path: &PathBuf) {
         self.bad.remove(path);
     }
-    /// Return a valid, unapplied member of a failed plan.
     fn return_unapplied(&mut self, path: PathBuf) {
         if self.files.contains_key(&path)
             && !self.bad.contains_key(&path)
@@ -307,8 +298,6 @@ impl Collection {
     pub fn total(&self) -> usize {
         self.files.len()
     }
-    /// Take one image that is not already in the plan.
-    /// At a cycle boundary deferred duplicates stay in the next bag.
     pub fn draw(&mut self, plan: &[PathBuf]) -> Result<PathBuf, String> {
         if self.remaining.is_empty() {
             self.remaining = self
@@ -328,7 +317,6 @@ impl Collection {
                 .cloned()
                 .collect();
             self.shuffle();
-            // Leave excluded members in the next cycle, without discarding alternatives.
             self.remaining.extend(deferred);
         }
         let index = self
@@ -340,7 +328,6 @@ impl Collection {
     }
 }
 
-/// One shuffle bag per distinct, normalized folder.
 #[derive(Default)]
 pub struct Folders {
     pub bags: BTreeMap<PathBuf, Collection>,
@@ -371,13 +358,8 @@ impl Folders {
 
 pub struct Unusable {
     pub path: PathBuf,
-    /// A read failure such as a sharing violation, not a verdict on the image data.
     pub transient: bool,
 }
-/// Assign one image per monitor, replacing unusable and refused images in place.
-/// `set` returns the Windows error when it refuses an image, or fails the rotation.
-/// Refused images stay rejected only if the rotation succeeds; corrupt ones always do.
-/// Returns the override folder of each monitor that fell back to the default.
 pub fn assign_wallpapers(
     config: &Config,
     folders: &mut Folders,
@@ -469,7 +451,6 @@ pub fn supported(path: &std::path::Path) -> bool {
 }
 #[cfg(windows)]
 const REPARSE_POINT: u32 = 0x400;
-/// Directory enumeration only: no image is opened, and reparse points are skipped.
 pub fn scan(folder: &std::path::Path) -> std::io::Result<BTreeMap<PathBuf, Stamp>> {
     let mut result = BTreeMap::new();
     for entry in std::fs::read_dir(folder)? {
@@ -498,7 +479,6 @@ pub fn scan(folder: &std::path::Path) -> std::io::Result<BTreeMap<PathBuf, Stamp
     Ok(result)
 }
 
-/// Physical screen coordinates; negative origins and portrait monitors are valid.
 #[derive(Clone, Copy, Debug)]
 pub struct Bounds {
     pub left: i32,
@@ -517,12 +497,9 @@ pub fn covers_monitor(window: Bounds, monitor: Bounds) -> bool {
         && window.bottom >= monitor.bottom
 }
 
-/// Scale logical pixels, rounding to the nearest physical pixel.
 pub fn scaled(value: i32, dpi: u32) -> i32 {
     (value * dpi as i32 + 48) / 96
 }
-/// Place a window of fixed logical content entirely inside a work area. Returns its
-/// rectangle and the layout DPI, reduced only when the content would not fit.
 pub fn fit_window(
     origin: (i32, i32),
     frame: (i32, i32),
@@ -562,7 +539,6 @@ mod tests {
         width: 1920,
         height: 1080,
     };
-    /// One bag per monitor rule; `rules` names the override folder of each monitor.
     fn setup(
         bags: &[(&str, usize)],
         rules: &[&str],
@@ -592,8 +568,6 @@ mod tests {
         (config, folders, targets)
     }
     type SetCalls = Vec<(usize, PathBuf)>;
-    /// Refuse the named images on two monitors; return the result, set calls and
-    /// validated batch sizes.
     fn assign_with_refusals(
         folders: &mut Folders,
         refuse: impl Fn(&std::path::Path) -> bool,
@@ -959,7 +933,6 @@ mod tests {
             config.folder_for("other", portrait),
             std::path::Path::new("default")
         );
-        // Enumeration of a disconnected device does not participate in serialization.
         assert_eq!(Config::parse(&config.encode().unwrap()).unwrap(), config);
     }
     #[test]
@@ -1232,7 +1205,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("corrupt.JPG"), b"not an image").unwrap();
         std::fs::write(dir.join("ignored.txt"), b"text").unwrap();
-        assert_eq!(scan(&dir).unwrap().len(), 1); // Decoding belongs to Windows WIC validation.
+        assert_eq!(scan(&dir).unwrap().len(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(scan(&dir).is_err());
     }
